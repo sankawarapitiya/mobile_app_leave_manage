@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
@@ -6,6 +6,7 @@ import {
   ScrollView,
   RefreshControl,
   Pressable,
+  Alert,
 } from 'react-native';
 import {
   Plus,
@@ -18,27 +19,28 @@ import {
   Fingerprint,
   RefreshCw,
   CalendarDays,
-  LogIn,
-  LogOut,
   Timer,
-  CheckCircle2,
   AlertCircle,
-  HelpCircle,
 } from 'lucide-react-native';
+import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { firebaseInitError, isFirebaseConfigured } from '../../services/firebase/config';
 import { leaveService } from '../../services/firebase/leaveService';
 import {
   LeaveRequest,
   UserLeaveBalances,
   CompanyHoliday,
-  DailyAttendanceSummary,
+  AppUpdateInfo,
 } from '../../types';
 import { AnimatedHeader } from '../../components/AnimatedHeader';
 import { LeaveBalanceRingCard } from '../../components/LeaveBalanceRingCard';
 import { LeaveRequestCard } from '../../components/LeaveRequestCard';
 import { DashboardSkeleton } from '../../components/SkeletonLoader';
+import { AppUpdateBanner } from '../../components/AppUpdateBanner';
+import { AppUpdateModal } from '../../components/AppUpdateModal';
+import { checkForAppUpdate } from '../../services/updateService';
 import { formatDate, formatShortDate } from '../../utils/dateUtils';
 import { palette } from '../../theme/colors';
 import { triggerHaptic } from '../../utils/haptics';
@@ -52,50 +54,85 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     currentOrgName,
     recentPunches,
     dailyAttendance,
+    syncError,
     loadRecentPunches,
-  } = useAuthStore();
+  } = useAuthStore(
+    useShallow((s) => ({
+      user: s.user,
+      currentOrgId: s.currentOrgId,
+      currentOrgName: s.currentOrgName,
+      recentPunches: s.recentPunches,
+      dailyAttendance: s.dailyAttendance,
+      syncError: s.syncError,
+      loadRecentPunches: s.loadRecentPunches,
+    }))
+  );
+
+  const userId = user?.uid;
+  const targetOrg = user?.orgId || currentOrgId;
+  const fpId = user?.fingerprintId || user?.fingerprint_id || user?.rawUserId;
+  const subKey = userId ? `${userId}_${targetOrg || ''}` : '';
 
   const [balances, setBalances] = useState<UserLeaveBalances | null>(null);
   const [requests, setRequests] = useState<LeaveRequest[]>([]);
   const [holidays, setHolidays] = useState<CompanyHoliday[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
   const [attendanceViewMode, setAttendanceViewMode] = useState<'daily' | 'raw'>('daily');
 
-  useEffect(() => {
-    if (!user) return;
+  // App Update states
+  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
 
-    setLoading(true);
+  const loading = Boolean(subKey) && loadedKey !== subKey;
+
+  // Check for app updates on mount
+  useEffect(() => {
+    let isMounted = true;
+    checkForAppUpdate(targetOrg).then((res) => {
+      if (isMounted && res.isUpdateAvailable && res.updateInfo) {
+        setAvailableUpdate(res.updateInfo);
+        if (res.updateInfo.forceUpdate) {
+          setShowUpdateModal(true);
+        }
+      }
+    });
+    return () => {
+      isMounted = false;
+    };
+  }, [targetOrg]);
+
+  useEffect(() => {
+    if (!userId || !subKey) return;
 
     // Smooth loading safety timer (max 2.5s fallback)
     const safetyTimer = setTimeout(() => {
-      setLoading(false);
+      setLoadedKey(subKey);
     }, 2500);
 
     // Subscribe to Balances (resolving cloud leave balances via fingerprintId / rawUserId / uid)
-    const fpId = user.fingerprintId || user.fingerprint_id || user.rawUserId;
     const unsubBalances = leaveService.subscribeToUserBalances(
-      user.uid,
+      userId,
       (data) => {
         setBalances(data);
       },
-      user.orgId || currentOrgId,
+      targetOrg,
       fpId
     );
 
     // Subscribe to User Leave Requests
     const unsubRequests = leaveService.subscribeToUserRequests(
-      user.uid,
+      userId,
       (data) => {
         setRequests(data);
-        setLoading(false);
+        setLoadedKey(subKey);
       },
-      user.orgId || currentOrgId,
+      targetOrg,
       fpId
     );
 
     // Subscribe to Company Holidays under organization in Firestore
-    const targetOrg = user?.orgId || currentOrgId;
     const unsubHolidays = leaveService.subscribeToCompanyHolidays((data) => {
       setHolidays(data);
     }, targetOrg);
@@ -109,25 +146,114 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
       unsubRequests();
       unsubHolidays();
     };
-  }, [user, currentOrgId]);
+  }, [userId, targetOrg, fpId, subKey, loadRecentPunches]);
 
-  const onRefresh = async () => {
+  const onRefresh = useCallback(async () => {
     setRefreshing(true);
     triggerHaptic.selection();
     await Promise.all([
       loadRecentPunches(),
+      checkForAppUpdate(targetOrg).then((res) => {
+        if (res.isUpdateAvailable && res.updateInfo) {
+          setAvailableUpdate(res.updateInfo);
+        }
+      }),
       new Promise((r) => setTimeout(r, 600)),
     ]);
     setRefreshing(false);
-  };
+  }, [loadRecentPunches, targetOrg]);
 
-  const upcomingApprovedLeave = requests.find(
-    (r) =>
-      (r.status === 'approved' || String(r.status || '').toLowerCase() === 'approved') &&
-      Boolean(r.startDate || (r as any).start_date) &&
-      !isNaN(new Date(r.startDate || (r as any).start_date).getTime()) &&
-      new Date(r.startDate || (r as any).start_date) >= new Date(new Date().setHours(0, 0, 0, 0))
+  const handleCancelRequest = useCallback(
+    (requestId: string) => {
+      if (!userId) return;
+      triggerHaptic.warning();
+      Alert.alert(
+        'Cancel Leave Request',
+        'Are you sure you want to cancel this pending leave request? Your balance will be restored.',
+        [
+          { text: 'Keep It', style: 'cancel' },
+          {
+            text: 'Cancel Request',
+            style: 'destructive',
+            onPress: async () => {
+              await leaveService.cancelLeaveRequest(requestId, userId, targetOrg);
+              triggerHaptic.success();
+            },
+          },
+        ]
+      );
+    },
+    [userId, targetOrg]
   );
+
+  const { quotaBalances, quotaFreeBalances, balanceRows } = useMemo(() => {
+    const all = balances?.balances || [];
+
+    const isCoreLeave = (b: any) => {
+      const code = String(b.code || '').toUpperCase();
+      const name = String(b.leaveTypeName || '').toLowerCase();
+      return (
+        code === 'CAS' ||
+        code === 'MED' ||
+        code === 'SICK' ||
+        code === 'ANNUAL' ||
+        code === 'VAC' ||
+        name.includes('casual') ||
+        name.includes('medical') ||
+        name.includes('sick')
+      );
+    };
+
+    const withQuota = all.filter(
+      (b) =>
+        isCoreLeave(b) ||
+        b.allocatedDays + (b.carriedForwardDays || 0) > 0 ||
+        b.usedDays > 0
+    );
+    const quotaFree = all.filter(
+      (b) =>
+        !isCoreLeave(b) &&
+        b.allocatedDays + (b.carriedForwardDays || 0) === 0 &&
+        b.usedDays === 0
+    );
+
+    const unsortedRings = withQuota.length > 0 ? withQuota : all;
+    const displayRings = [...unsortedRings].sort((a, b) => {
+      const getPriority = (item: any) => {
+        const c = String(item.code || '').toUpperCase();
+        const n = String(item.leaveTypeName || '').toLowerCase();
+        if (c === 'CAS' || n.includes('casual')) return 1;
+        if (c === 'MED' || c === 'SICK' || n.includes('medical') || n.includes('sick')) return 2;
+        if (c === 'VAC' || c === 'ANNUAL' || n.includes('annual')) return 3;
+        if (c === 'DL' || c === 'DUTY' || n.includes('duty')) return 4;
+        if (c === 'CO' || c === 'COMP' || n.includes('comp')) return 5;
+        return 10;
+      };
+      return getPriority(a) - getPriority(b);
+    });
+
+    const rows: [typeof displayRings[number], typeof displayRings[number] | undefined][] = [];
+    for (let i = 0; i < displayRings.length; i += 2) {
+      rows.push([displayRings[i], displayRings[i + 1]]);
+    }
+    return {
+      quotaBalances: withQuota,
+      quotaFreeBalances: quotaFree,
+      balanceRows: rows,
+    };
+  }, [balances]);
+
+  const upcomingApprovedLeave = useMemo(() => {
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    return requests.find(
+      (r) =>
+        (r.status === 'approved' || String(r.status || '').toLowerCase() === 'approved') &&
+        Boolean(r.startDate || (r as any).start_date) &&
+        !isNaN(new Date(r.startDate || (r as any).start_date).getTime()) &&
+        new Date(r.startDate || (r as any).start_date) >= startOfToday
+    );
+  }, [requests]);
 
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
@@ -147,6 +273,15 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
           <DashboardSkeleton />
         ) : (
           <>
+            {/* App Update Banner (if available and not dismissed) */}
+            {availableUpdate && dismissedUpdateVersion !== availableUpdate.version && (
+              <AppUpdateBanner
+                updateInfo={availableUpdate}
+                onPress={() => setShowUpdateModal(true)}
+                onDismiss={() => setDismissedUpdateVersion(availableUpdate.version)}
+              />
+            )}
+
             {/* Organization Partition Cloud Badge */}
             <View
               style={[
@@ -185,14 +320,46 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                 style={[
                   styles.syncBadge,
                   {
-                    backgroundColor: colors.successBg,
+                    backgroundColor: !isFirebaseConfigured
+                      ? colors.warningBg
+                      : firebaseInitError || syncError
+                      ? colors.dangerBg
+                      : colors.successBg,
                     borderRadius: borderRadius.full,
                   },
                 ]}
               >
-                <View style={[styles.liveDot, { backgroundColor: colors.success }]} />
-                <Text style={[typography.caption, { color: colors.success, fontWeight: '700', fontSize: 11 }]}>
-                  Cloud Active
+                <View
+                  style={[
+                    styles.liveDot,
+                    {
+                      backgroundColor: !isFirebaseConfigured
+                        ? colors.warning
+                        : firebaseInitError || syncError
+                        ? colors.danger
+                        : colors.success,
+                    },
+                  ]}
+                />
+                <Text
+                  style={[
+                    typography.caption,
+                    {
+                      color: !isFirebaseConfigured
+                        ? colors.warning
+                        : firebaseInitError || syncError
+                        ? colors.danger
+                        : colors.success,
+                      fontWeight: '700',
+                      fontSize: 11,
+                    },
+                  ]}
+                >
+                  {!isFirebaseConfigured
+                    ? 'Demo Mode'
+                    : firebaseInitError || syncError
+                    ? 'Sync Error'
+                    : 'Cloud Active'}
                 </Text>
               </View>
             </View>
@@ -258,52 +425,37 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
             {/* Dynamic Leave Balance Grid from Cloud Firestore */}
             {balances?.balances && balances.balances.length > 0 ? (
               <View style={styles.balanceGrid}>
-                {(() => {
-                  const quotaBalances = balances.balances.filter(
-                    (b) => (b.allocatedDays + (b.carriedForwardDays || 0)) > 0 || b.usedDays > 0
-                  );
-                  const quotaFreeBalances = balances.balances.filter(
-                    (b) => (b.allocatedDays + (b.carriedForwardDays || 0)) === 0 && b.usedDays === 0
-                  );
-                  const displayRings = quotaBalances.length > 0 ? quotaBalances : balances.balances;
+                {balanceRows.map(([first, second], rowIdx) => (
+                  <View key={`bal_row_${rowIdx}`} style={styles.gridRow}>
+                    <LeaveBalanceRingCard
+                      title={first.leaveTypeName}
+                      code={first.code}
+                      total={first.allocatedDays + (first.carriedForwardDays || 0)}
+                      used={first.usedDays}
+                      pending={first.pendingDays || 0}
+                      remaining={first.remainingDays}
+                      accentColor={first.color || colors.primary}
+                      isPaid={first.isPaid}
+                    />
+                    {second ? (
+                      <LeaveBalanceRingCard
+                        title={second.leaveTypeName}
+                        code={second.code}
+                        total={second.allocatedDays + (second.carriedForwardDays || 0)}
+                        used={second.usedDays}
+                        pending={second.pendingDays || 0}
+                        remaining={second.remainingDays}
+                        accentColor={second.color || colors.primary}
+                        isPaid={second.isPaid}
+                      />
+                    ) : (
+                      <View style={{ flex: 1, minWidth: 155 }} />
+                    )}
+                  </View>
+                ))}
 
-                  return (
-                    <>
-                      {Array.from({ length: Math.ceil(displayRings.length / 2) }).map((_, rowIdx) => {
-                        const first = displayRings[rowIdx * 2];
-                        const second = displayRings[rowIdx * 2 + 1];
-                        return (
-                          <View key={`bal_row_${rowIdx}`} style={styles.gridRow}>
-                            <LeaveBalanceRingCard
-                              title={first.leaveTypeName}
-                              code={first.code}
-                              total={first.allocatedDays + (first.carriedForwardDays || 0)}
-                              used={first.usedDays}
-                              pending={first.pendingDays || 0}
-                              remaining={first.remainingDays}
-                              accentColor={first.color || colors.primary}
-                              isPaid={first.isPaid}
-                            />
-                            {second ? (
-                              <LeaveBalanceRingCard
-                                title={second.leaveTypeName}
-                                code={second.code}
-                                total={second.allocatedDays + (second.carriedForwardDays || 0)}
-                                used={second.usedDays}
-                                pending={second.pendingDays || 0}
-                                remaining={second.remainingDays}
-                                accentColor={second.color || colors.primary}
-                                isPaid={second.isPaid}
-                              />
-                            ) : (
-                              <View style={{ flex: 1, minWidth: 155 }} />
-                            )}
-                          </View>
-                        );
-                      })}
-
-                      {/* Quota-Free Entitlements Badge Row */}
-                      {quotaFreeBalances.length > 0 && quotaBalances.length > 0 && (
+                {/* Quota-Free Entitlements Badge Row */}
+                {quotaFreeBalances.length > 0 && quotaBalances.length > 0 && (
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
                           {quotaFreeBalances.map((qf) => (
                             <View
@@ -338,9 +490,6 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                           ))}
                         </View>
                       )}
-                    </>
-                  );
-                })()}
               </View>
             ) : (
               /* Fallback 2x2 Leave Balance Grid (Using Real Org Policy: Casual 21, Medical 24) */
@@ -350,18 +499,18 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                     type="casual"
                     title="Casual Leave"
                     code="CAS"
-                    total={balances?.casual.total || 21}
-                    used={balances?.casual.used || 0}
-                    pending={balances?.casual.pending || 0}
+                    total={balances?.casual.total ?? 21}
+                    used={balances?.casual.used ?? 0}
+                    pending={balances?.casual.pending ?? 0}
                     accentColor={palette.leaveTypes.casual.color}
                   />
                   <LeaveBalanceRingCard
                     type="sick"
                     title="Medical / Sick"
                     code="MED"
-                    total={balances?.sick.total || 24}
-                    used={balances?.sick.used || 0}
-                    pending={balances?.sick.pending || 0}
+                    total={balances?.sick.total ?? 24}
+                    used={balances?.sick.used ?? 0}
+                    pending={balances?.sick.pending ?? 0}
                     accentColor={palette.leaveTypes.sick.color}
                   />
                 </View>
@@ -371,17 +520,17 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                     type="duty"
                     title="Duty Leave"
                     code="DL"
-                    total={0}
-                    used={0}
-                    pending={0}
+                    total={balances?.duty?.total ?? 0}
+                    used={balances?.duty?.used ?? 0}
+                    pending={balances?.duty?.pending ?? 0}
                     accentColor={palette.leaveTypes.duty.color}
                   />
                   <LeaveBalanceRingCard
                     type="unpaid"
                     title="Unpaid"
                     code="UNPAID"
-                    total={balances?.unpaid.used || 0}
-                    used={balances?.unpaid.used || 0}
+                    total={balances?.unpaid.used ?? 0}
+                    used={balances?.unpaid.used ?? 0}
                     pending={0}
                     accentColor={palette.leaveTypes.unpaid.color}
                   />
@@ -489,6 +638,33 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                   </Pressable>
                 </View>
               </View>
+
+              {(firebaseInitError || syncError) && (
+                <Pressable
+                  onPress={() => {
+                    triggerHaptic.selection();
+                    loadRecentPunches();
+                  }}
+                  style={[
+                    styles.emptyPunchesBox,
+                    {
+                      backgroundColor: colors.dangerBg,
+                      borderColor: colors.danger,
+                      borderRadius: borderRadius.md,
+                      marginBottom: 10,
+                      paddingVertical: 12,
+                    },
+                  ]}
+                >
+                  <AlertCircle size={20} color={colors.danger} />
+                  <Text style={[typography.subtitle2, { color: colors.danger, textAlign: 'center' }]}>
+                    {firebaseInitError || syncError}
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary, textAlign: 'center' }]}>
+                    Tap here to retry syncing from Cloud Firestore
+                  </Text>
+                </Pressable>
+              )}
 
               {attendanceViewMode === 'daily' ? (
                 dailyAttendance && dailyAttendance.length > 0 ? (
@@ -978,9 +1154,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                   key={req.id}
                   request={req}
                   index={index}
-                  onCancel={async (id) => {
-                    if (user) await leaveService.cancelLeaveRequest(id, user.uid);
-                  }}
+                  onCancel={handleCancelRequest}
                 />
               ))}
 
@@ -1008,6 +1182,13 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
           </>
         )}
       </ScrollView>
+
+      {/* In-App Update Modal */}
+      <AppUpdateModal
+        visible={showUpdateModal}
+        updateInfo={availableUpdate}
+        onClose={() => setShowUpdateModal(false)}
+      />
     </View>
   );
 };

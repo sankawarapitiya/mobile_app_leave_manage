@@ -1,10 +1,11 @@
 import React, { useEffect } from 'react';
-import { View, StyleSheet, ViewStyle, StyleProp } from 'react-native';
+import { View, ViewStyle, StyleProp } from 'react-native';
 import Animated, {
   useSharedValue,
   useAnimatedStyle,
   withRepeat,
   withTiming,
+  cancelAnimation,
   Easing,
 } from 'react-native-reanimated';
 import { useTheme } from '../theme/ThemeContext';
@@ -16,7 +17,7 @@ interface SkeletonProps {
   style?: StyleProp<ViewStyle>;
 }
 
-export const Skeleton: React.FC<SkeletonProps> = ({
+export const Skeleton: React.FC<SkeletonProps> = React.memo(({
   width = '100%',
   height = 20,
   borderRadius = 8,
@@ -26,15 +27,18 @@ export const Skeleton: React.FC<SkeletonProps> = ({
   const opacity = useSharedValue(0.4);
 
   useEffect(() => {
-    opacity.value = withRepeat(
-      withTiming(0.85, { duration: 800, easing: Easing.inOut(Easing.ease) }),
-      -1,
-      true
+    opacity.set(
+      withRepeat(
+        withTiming(0.85, { duration: 800, easing: Easing.inOut(Easing.ease) }),
+        -1,
+        true
+      )
     );
-  }, []);
+    return () => cancelAnimation(opacity);
+  }, [opacity]);
 
   const animatedStyle = useAnimatedStyle(() => ({
-    opacity: opacity.value,
+    opacity: opacity.get(),
   }));
 
   return (
@@ -51,10 +55,12 @@ export const Skeleton: React.FC<SkeletonProps> = ({
       ]}
     />
   );
-};
+});
 
-export const DashboardSkeleton: React.FC = () => {
-  const { colors, borderRadius, spacing } = useTheme();
+Skeleton.displayName = 'Skeleton';
+
+export const DashboardSkeleton: React.FC = React.memo(() => {
+  const { borderRadius, spacing } = useTheme();
 
   return (
     <View style={{ padding: spacing.base, gap: 16 }}>
@@ -74,4 +80,6 @@ export const DashboardSkeleton: React.FC = () => {
       <Skeleton height={120} borderRadius={borderRadius.lg} />
     </View>
   );
-};
+});
+
+DashboardSkeleton.displayName = 'DashboardSkeleton';

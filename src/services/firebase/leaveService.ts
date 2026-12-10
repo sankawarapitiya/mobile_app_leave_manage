@@ -3,7 +3,6 @@ import {
   doc,
   query,
   where,
-  orderBy,
   limit,
   onSnapshot,
   runTransaction,
@@ -12,16 +11,14 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './config';
-import { DEFAULT_ORG_ID } from './authService';
+import { DEFAULT_ORG_ID, normalizeOrgId } from './authService';
 import {
   LeaveRequest,
   LeaveRequestStatus,
   UserLeaveBalances,
   EmployeeLeaveBalanceItem,
-  CloudLeaveType,
   CloudLeaveCategory,
   CompanyHoliday,
-  LeaveType,
 } from '../../types';
 import {
   MOCK_LEAVE_BALANCES,
@@ -41,6 +38,114 @@ let localHolidays: CompanyHoliday[] = [...MOCK_COMPANY_HOLIDAYS];
 const listeners: Set<() => void> = new Set();
 const notifyListeners = () => {
   listeners.forEach((listener) => listener());
+};
+
+const matchesOrgPartition = (data: Record<string, any> | undefined, targetOrg: string): boolean => {
+  const docOrg = String(data?.organizationId || data?.orgId || data?.org_id || '')
+    .trim()
+    .toUpperCase();
+  if (docOrg) {
+    return docOrg === targetOrg;
+  }
+  return targetOrg === normalizeOrgId(DEFAULT_ORG_ID);
+};
+
+const mergeLeaveRequests = (rootList: LeaveRequest[], orgList: LeaveRequest[]): LeaveRequest[] => {
+  const map = new Map<string, LeaveRequest>();
+  [...rootList, ...orgList].forEach((req) => {
+    const numId =
+      req.requestId ||
+      req.numericId ||
+      (typeof req.id === 'string' && req.id.startsWith('req_') ? req.id.replace('req_', '') : req.id);
+    const key = String(numId || `${req.userId}_${req.startDate}_${req.leaveTypeId}`);
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, req);
+      return;
+    }
+
+    const existingStatus = String(existing.status || '').toLowerCase();
+    const incomingStatus = String(req.status || '').toLowerCase();
+    const existingPending = existingStatus === 'pending';
+    const incomingPending = incomingStatus === 'pending';
+
+    if (existingPending && !incomingPending) {
+      map.set(key, req);
+    } else if (!existingPending && incomingPending) {
+      // Keep decisive status
+    } else {
+      const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+      const incomingTime = new Date(req.updatedAt || req.createdAt || 0).getTime();
+      if (incomingTime >= existingTime) {
+        map.set(key, req);
+      }
+    }
+  });
+  return Array.from(map.values());
+};
+
+const subscribePartitionLeaveRequests = (
+  firestore: NonNullable<typeof db>,
+  targetOrg: string,
+  matchesFilter: (data: Record<string, any>, docId: string) => boolean,
+  onMerged: (merged: LeaveRequest[]) => void,
+  label: string
+): Unsubscribe => {
+  let rootList: LeaveRequest[] = [];
+  let orgList: LeaveRequest[] = [];
+
+  const emitMerged = () => {
+    onMerged(mergeLeaveRequests(rootList, orgList));
+  };
+
+  let unsubRoot: Unsubscribe = () => {};
+  try {
+    unsubRoot = onSnapshot(
+      collection(firestore, 'leave_requests'),
+      (snapshot) => {
+        rootList = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, any>;
+          if (matchesOrgPartition(data, targetOrg) && matchesFilter(data, docSnap.id)) {
+            rootList.push(normalizeLeaveRequest(data, docSnap.id));
+          }
+        });
+        emitMerged();
+      },
+      (error) => {
+        console.warn(`[Firestore] ${label} root error:`, error.message);
+      }
+    );
+  } catch (e) {
+    console.warn(`[Firestore] ${label} root failed to attach:`, e);
+  }
+
+  let unsubOrg: Unsubscribe = () => {};
+  try {
+    unsubOrg = onSnapshot(
+      collection(firestore, 'organizations', targetOrg, 'leave_requests'),
+      (snapshot) => {
+        orgList = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as Record<string, any>;
+          if (matchesFilter(data, docSnap.id)) {
+            orgList.push(normalizeLeaveRequest({ ...data, organizationId: targetOrg }, docSnap.id));
+          }
+        });
+        emitMerged();
+      },
+      (error) => {
+        console.warn(`[Firestore] ${label} org error:`, error.message);
+      }
+    );
+  } catch (e) {
+    console.warn(`[Firestore] ${label} org failed to attach:`, e);
+  }
+
+  return () => {
+    unsubRoot();
+    unsubOrg();
+  };
 };
 
 /**
@@ -130,6 +235,51 @@ export function normalizeCloudLeaveBalances(data: any, fallbackUserId: string): 
   const annualPending = annualItem ? (annualItem.pendingDays || 0) : data.annual?.pending ?? 0;
 
   const unpaidUsed = unpaidItem ? unpaidItem.usedDays : data.unpaid?.used ?? 0;
+
+  // Ensure core statutory leave types (Casual and Medical/Sick) are always present in balancesArray
+  if (balancesArray.length > 0) {
+    if (!casualItem && casualTotal > 0) {
+      const casualRemaining = Math.max(0, casualTotal - casualUsed);
+      balancesArray.unshift({
+        leaveTypeId: 1,
+        leaveTypeName: 'Casual Leave',
+        code: 'CAS',
+        allocatedDays: casualTotal,
+        carriedForwardDays: 0,
+        usedDays: casualUsed,
+        remainingDays: casualRemaining,
+        notes: 'Standard Casual Quota',
+        color: '#10b981',
+        isPaid: true,
+        pendingDays: casualPending,
+      });
+    }
+
+    if (!sickItem && sickTotal > 0) {
+      const sickRemaining = Math.max(0, sickTotal - sickUsed);
+      const casIdx = balancesArray.findIndex(
+        (b) => b.code === 'CAS' || b.leaveTypeName.toLowerCase().includes('casual')
+      );
+      const newSick: EmployeeLeaveBalanceItem = {
+        leaveTypeId: 3,
+        leaveTypeName: 'Medical / Sick Leave',
+        code: 'MED',
+        allocatedDays: sickTotal,
+        carriedForwardDays: 0,
+        usedDays: sickUsed,
+        remainingDays: sickRemaining,
+        notes: 'Medical & Sick Quota',
+        color: '#ef4444',
+        isPaid: true,
+        pendingDays: sickPending,
+      };
+      if (casIdx >= 0) {
+        balancesArray.splice(casIdx + 1, 0, newSick);
+      } else {
+        balancesArray.push(newSick);
+      }
+    }
+  }
 
   return {
     userId: data.userId || fallbackUserId,
@@ -234,6 +384,17 @@ export function normalizeLeaveRequest(data: any, fallbackId?: string): LeaveRequ
   const displayName = data.employeeName || data.userName || (rawId ? `Employee #${rawId}` : 'Employee');
   const displayTypeName = rawTypeName || (resolvedLeaveType ? resolvedLeaveType.charAt(0).toUpperCase() + resolvedLeaveType.slice(1) + ' Leave' : 'Leave');
 
+  const rawDayType = String(data.dayType || data.day_type || '').trim().toUpperCase();
+  const resolvedIsHalfDay =
+    Boolean(data.isHalfDay ?? data.is_half_day ?? false) ||
+    rawDayType === 'FIRST_HALF' ||
+    rawDayType === 'SECOND_HALF' ||
+    rawDayType === 'HALF_DAY';
+  const resolvedHalfDayPeriod =
+    data.halfDayPeriod ||
+    data.half_day_period ||
+    (rawDayType === 'SECOND_HALF' ? 'second_half' : rawDayType === 'FIRST_HALF' ? 'first_half' : undefined);
+
   return {
     ...data,
     id: finalId,
@@ -260,8 +421,8 @@ export function normalizeLeaveRequest(data: any, fallbackId?: string): LeaveRequ
     totalDays,
     daysRequested: totalDays,
     days_requested: totalDays,
-    isHalfDay: Boolean(data.isHalfDay ?? data.is_half_day ?? false),
-    halfDayPeriod: data.halfDayPeriod || data.half_day_period,
+    isHalfDay: resolvedIsHalfDay,
+    halfDayPeriod: resolvedHalfDayPeriod,
     status: validStatus,
     status_upper: validStatus.toUpperCase(),
     reason: data.reason || '',
@@ -313,7 +474,7 @@ export const leaveService = {
   ): Unsubscribe => {
     const rawId = String(rawUserId || userId || '').replace(/^emp_/, '').trim();
     const cleanAuthUid = String(userId || '').trim();
-    const targetOrg = (orgId || DEFAULT_ORG_ID).trim().toUpperCase();
+    const targetOrg = normalizeOrgId(orgId);
 
     if (!isFirebaseConfigured || !db) {
       const emit = () => {
@@ -327,105 +488,30 @@ export const leaveService = {
       return () => listeners.delete(emit);
     }
 
-    const firestore = db;
-    let rootList: LeaveRequest[] = [];
-    let orgList: LeaveRequest[] = [];
-
-    const mergeAndEmit = () => {
-      const map = new Map<string, LeaveRequest>();
-      [...rootList, ...orgList].forEach((req) => {
-        const numId = req.requestId || req.numericId || (typeof req.id === 'string' && req.id.startsWith('req_') ? req.id.replace('req_', '') : req.id);
-        const key = String(numId || `${req.userId}_${req.startDate}_${req.leaveTypeId}`);
-        const existing = map.get(key);
-        if (!existing) {
-          map.set(key, req);
-        } else {
-          const existingStatus = String(existing.status || '').toLowerCase();
-          const incomingStatus = String(req.status || '').toLowerCase();
-          const existingPending = existingStatus === 'pending';
-          const incomingPending = incomingStatus === 'pending';
-
-          if (existingPending && !incomingPending) {
-            // Incoming is decisive (approved/rejected/cancelled) -> update!
-            map.set(key, req);
-          } else if (!existingPending && incomingPending) {
-            // Existing is decisive, ignore incoming stale pending
-          } else {
-            // Same status priority, pick newest timestamp
-            const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-            const incomingTime = new Date(req.updatedAt || req.createdAt || 0).getTime();
-            if (incomingTime >= existingTime) {
-              map.set(key, req);
-            }
-          }
-        }
-      });
-      const merged = Array.from(map.values()).sort(
-        (a, b) => new Date(b.createdAt || b.startDate || '').getTime() - new Date(a.createdAt || a.startDate || '').getTime()
+    const matchesUser = (data: Record<string, any>) => {
+      const docUserId = String(data.userId || '').replace(/^emp_/, '').trim();
+      const docRawId = String(data.rawUserId || data.fingerprintId || data.fingerprint_id || data.user_id || '').trim();
+      const docAuthUid = String(data.authUid || data.userId || '').trim();
+      return Boolean(
+        (rawId && (docRawId === rawId || docUserId === rawId)) ||
+        (cleanAuthUid && (docAuthUid === cleanAuthUid || docUserId === cleanAuthUid))
       );
-      onData(merged);
     };
 
-    let unsubRoot: Unsubscribe = () => {};
-    try {
-      unsubRoot = onSnapshot(
-        collection(firestore, 'leave_requests'),
-        (snapshot) => {
-          rootList = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data() as any;
-            const docUserId = String(data.userId || '').replace(/^emp_/, '').trim();
-            const docRawId = String(data.rawUserId || data.fingerprintId || data.fingerprint_id || data.user_id || '').trim();
-            const docAuthUid = String(data.authUid || data.userId || '').trim();
-            const matchesUser =
-              (rawId && (docRawId === rawId || docUserId === rawId)) ||
-              (cleanAuthUid && (docAuthUid === cleanAuthUid || docUserId === cleanAuthUid));
-            if (matchesUser) {
-              rootList.push(normalizeLeaveRequest(data, docSnap.id));
-            }
-          });
-          mergeAndEmit();
-        },
-        (error) => {
-          console.warn('[Firestore] subscribeToUserRequests root error:', error.message);
-        }
-      );
-    } catch (e) {
-      console.warn('[Firestore] subscribeToUserRequests root failed to attach:', e);
-    }
-
-    let unsubOrg: Unsubscribe = () => {};
-    try {
-      unsubOrg = onSnapshot(
-        collection(firestore, 'organizations', targetOrg, 'leave_requests'),
-        (snapshot) => {
-          orgList = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data() as any;
-            const docUserId = String(data.userId || '').replace(/^emp_/, '').trim();
-            const docRawId = String(data.rawUserId || data.fingerprintId || data.fingerprint_id || data.user_id || '').trim();
-            const docAuthUid = String(data.authUid || data.userId || '').trim();
-            const matchesUser =
-              (rawId && (docRawId === rawId || docUserId === rawId)) ||
-              (cleanAuthUid && (docAuthUid === cleanAuthUid || docUserId === cleanAuthUid));
-            if (matchesUser) {
-              orgList.push(normalizeLeaveRequest(data, docSnap.id));
-            }
-          });
-          mergeAndEmit();
-        },
-        (error) => {
-          console.warn('[Firestore] subscribeToUserRequests org error:', error.message);
-        }
-      );
-    } catch (e) {
-      console.warn('[Firestore] subscribeToUserRequests org failed to attach:', e);
-    }
-
-    return () => {
-      unsubRoot();
-      unsubOrg();
-    };
+    return subscribePartitionLeaveRequests(
+      db,
+      targetOrg,
+      (data) => matchesUser(data),
+      (merged) => {
+        const sorted = [...merged].sort(
+          (a, b) =>
+            new Date(b.createdAt || b.startDate || '').getTime() -
+            new Date(a.createdAt || a.startDate || '').getTime()
+        );
+        onData(sorted);
+      },
+      'subscribeToUserRequests'
+    );
   },
 
   /**
@@ -530,19 +616,35 @@ export const leaveService = {
     }
 
     try {
+      if (candidateIds.length === 0) {
+        onData(defaultBalance);
+        return () => {};
+      }
+
       let hasEmittedData = false;
+      let hasOrgData = false;
       let lastEmittedUpdatedAt = 0;
 
-      const handleBalanceSnap = (snapshot: any) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          const updatedTime = new Date(data.updatedAt || 0).getTime();
-          if (updatedTime >= lastEmittedUpdatedAt || !hasEmittedData) {
-            lastEmittedUpdatedAt = updatedTime;
-            hasEmittedData = true;
-            const normalized = normalizeCloudLeaveBalances(data, targetId);
-            onData(normalized);
-          }
+      const handleBalanceSnap = (snapshot: any, fromOrgPartition: boolean) => {
+        if (!snapshot.exists()) return;
+        const data = snapshot.data();
+        if (!fromOrgPartition && !matchesOrgPartition(data, targetOrg)) {
+          return;
+        }
+        if (!fromOrgPartition && hasOrgData) {
+          return;
+        }
+        const updatedTime = new Date(data.updatedAt || 0).getTime();
+        if (
+          !hasEmittedData ||
+          (fromOrgPartition && !hasOrgData) ||
+          updatedTime >= lastEmittedUpdatedAt
+        ) {
+          lastEmittedUpdatedAt = updatedTime;
+          hasEmittedData = true;
+          if (fromOrgPartition) hasOrgData = true;
+          const normalized = normalizeCloudLeaveBalances(data, targetId);
+          onData(normalized);
         }
       };
 
@@ -556,7 +658,7 @@ export const leaveService = {
         const orgDocRef = doc(firestore, 'organizations', targetOrg, 'leave_balances', id);
         const uOrg = onSnapshot(
           orgDocRef,
-          handleBalanceSnap,
+          (snap) => handleBalanceSnap(snap, true),
           (err) => console.warn(`[Firestore] org leave_balance listener notice (${id}):`, err.message)
         );
         unsubList.push(uOrg);
@@ -564,7 +666,7 @@ export const leaveService = {
         const rootDocRef = doc(firestore, 'leave_balances', id);
         const uRoot = onSnapshot(
           rootDocRef,
-          handleBalanceSnap,
+          (snap) => handleBalanceSnap(snap, false),
           (err) => console.warn(`[Firestore] root leave_balance listener notice (${id}):`, err.message)
         );
         unsubList.push(uRoot);
@@ -604,7 +706,7 @@ export const leaveService = {
             hasEmittedData = true;
             onData(defaultBalance);
           }
-        } catch (e) {
+        } catch {
           if (!hasEmittedData) {
             hasEmittedData = true;
             onData(defaultBalance);
@@ -688,7 +790,7 @@ export const leaveService = {
     onData: (requests: LeaveRequest[]) => void,
     orgId?: string
   ): Unsubscribe => {
-    const targetOrg = (orgId || DEFAULT_ORG_ID).trim().toUpperCase();
+    const targetOrg = normalizeOrgId(orgId);
 
     if (!isFirebaseConfigured || !db) {
       const emit = () => {
@@ -710,101 +812,26 @@ export const leaveService = {
       return () => listeners.delete(emit);
     }
 
-    const firestore = db;
-    let rootList: LeaveRequest[] = [];
-    let orgList: LeaveRequest[] = [];
-
-    const mergeAndEmit = () => {
-      const map = new Map<string, LeaveRequest>();
-      const allRequests = [...rootList, ...orgList];
-
-      allRequests.forEach((req) => {
-        const numId = req.requestId || req.numericId || (typeof req.id === 'string' && req.id.startsWith('req_') ? req.id.replace('req_', '') : req.id);
-        const key = String(numId || `${req.userId}_${req.startDate}_${req.leaveTypeId}`);
-        const existing = map.get(key);
-        if (!existing) {
-          map.set(key, req);
-        } else {
-          const existingStatus = String(existing.status || '').toLowerCase();
-          const incomingStatus = String(req.status || '').toLowerCase();
-          const existingPending = existingStatus === 'pending';
-          const incomingPending = incomingStatus === 'pending';
-
-          if (existingPending && !incomingPending) {
-            // Incoming is decisive (approved/rejected/cancelled) -> overwrite pending!
-            map.set(key, req);
-          } else if (!existingPending && incomingPending) {
-            // Existing is decisive, ignore incoming stale pending
-          } else {
-            const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-            const incomingTime = new Date(req.updatedAt || req.createdAt || 0).getTime();
-            if (incomingTime >= existingTime) {
-              map.set(key, req);
-            }
-          }
-        }
-      });
-
-      // Only requests that are strictly pending belong in the manager approval queue
-      const queue = Array.from(map.values())
-        .filter((r) => String(r.status || '').toLowerCase() === 'pending')
-        .map((r) => {
-          const conflict = leaveService.checkTeamConflict(r, allRequests);
-          return {
-            ...r,
-            hasConflict: conflict.hasConflict,
-            conflictingUsers: conflict.conflictingUsers,
-          };
-        })
-        .sort((a, b) => new Date(a.startDate || '').getTime() - new Date(b.startDate || '').getTime());
-
-      onData(queue);
-    };
-
-    let unsubRoot: Unsubscribe = () => {};
-    try {
-      unsubRoot = onSnapshot(
-        collection(firestore, 'leave_requests'),
-        (snapshot) => {
-          rootList = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data() as any;
-            rootList.push(normalizeLeaveRequest(data, docSnap.id));
-          });
-          mergeAndEmit();
-        },
-        (error) => {
-          console.warn('[Firestore] subscribeToManagerQueue root error:', error.message);
-        }
-      );
-    } catch (e) {
-      console.warn('[Firestore] subscribeToManagerQueue root failed to attach:', e);
-    }
-
-    let unsubOrg: Unsubscribe = () => {};
-    try {
-      unsubOrg = onSnapshot(
-        collection(firestore, 'organizations', targetOrg, 'leave_requests'),
-        (snapshot) => {
-          orgList = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data() as any;
-            orgList.push(normalizeLeaveRequest(data, docSnap.id));
-          });
-          mergeAndEmit();
-        },
-        (error) => {
-          console.warn('[Firestore] subscribeToManagerQueue org error:', error.message);
-        }
-      );
-    } catch (e) {
-      console.warn('[Firestore] subscribeToManagerQueue org failed to attach:', e);
-    }
-
-    return () => {
-      unsubRoot();
-      unsubOrg();
-    };
+    return subscribePartitionLeaveRequests(
+      db,
+      targetOrg,
+      () => true,
+      (merged) => {
+        const queue = merged
+          .filter((r) => String(r.status || '').toLowerCase() === 'pending')
+          .map((r) => {
+            const conflict = leaveService.checkTeamConflict(r, merged);
+            return {
+              ...r,
+              hasConflict: conflict.hasConflict,
+              conflictingUsers: conflict.conflictingUsers,
+            };
+          })
+          .sort((a, b) => new Date(a.startDate || '').getTime() - new Date(b.startDate || '').getTime());
+        onData(queue);
+      },
+      'subscribeToManagerQueue'
+    );
   },
 
   /**
@@ -814,7 +841,7 @@ export const leaveService = {
     onData: (holidays: CompanyHoliday[]) => void,
     orgId?: string
   ): Unsubscribe => {
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
     if (!isFirebaseConfigured || !db) {
       onData(localHolidays);
       return () => {};
@@ -862,7 +889,7 @@ export const leaveService = {
    * Get Company Holidays as Promise from organizations/{orgId}/holidays
    */
   getCompanyHolidays: async (orgId?: string): Promise<CompanyHoliday[]> => {
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
     if (!isFirebaseConfigured || !db) return localHolidays;
 
     try {
@@ -899,9 +926,10 @@ export const leaveService = {
     }
 
     try {
+      const targetOrg = normalizeOrgId(orgId);
       const q = query(
-        collection(db, 'organizations', orgId || 'DSOFFICE_LUNUGAMWEHERA', 'employees'),
-        limit(100)
+        collection(db, 'organizations', targetOrg, 'employees'),
+        limit(1000)
       );
       return onSnapshot(
         q,
@@ -910,31 +938,36 @@ export const leaveService = {
           snapshot.forEach((docSnap) => {
             list.push({ id: docSnap.id, ...docSnap.data() });
           });
-          onData(list.length > 0 ? list : MOCK_USERS);
+          onData(list);
         },
         (error) => {
           console.warn('[Firestore] subscribeToOrganizationEmployees error:', error);
-          onData(MOCK_USERS);
+          onData([]);
         }
       );
     } catch {
-      onData(MOCK_USERS);
+      onData([]);
       return () => {};
     }
   },
 
   /**
-   * Subscribe to Team Leaves for Calendar overview
+   * Subscribe to Team Leaves for Calendar overview (partition-scoped, supporting org-wide manager/general visibility)
    */
   subscribeToTeamLeaves: (
     department: string,
-    onData: (requests: LeaveRequest[]) => void
+    onData: (requests: LeaveRequest[]) => void,
+    orgId?: string
   ): Unsubscribe => {
+    const cleanDept = String(department || 'ALL').trim().toLowerCase();
+    const includeAllDepts = !cleanDept || cleanDept === 'all' || cleanDept === 'administration';
+    const targetOrg = normalizeOrgId(orgId);
+
     if (!isFirebaseConfigured || !db) {
       const emit = () => {
         const approvedAndPending = localRequests.filter(
           (r) =>
-            r.department.toLowerCase() === department.toLowerCase() &&
+            (includeAllDepts || r.department.toLowerCase() === cleanDept) &&
             (r.status === 'approved' || r.status === 'pending')
         );
         onData(approvedAndPending);
@@ -944,37 +977,22 @@ export const leaveService = {
       return () => listeners.delete(emit);
     }
 
-    try {
-      const q = query(
-        collection(db, 'leave_requests'),
-        where('department', '==', department)
-      );
-      return onSnapshot(
-        q,
-        (snapshot) => {
-          const list: LeaveRequest[] = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data() as LeaveRequest;
-            if (data.status === 'approved' || data.status === 'pending' || (data as any).status_upper === 'APPROVED') {
-              list.push(normalizeLeaveRequest(data, docSnap.id));
-            }
-          });
-          onData(list);
-        },
-        () => {
-          onData(
-            localRequests.filter(
-              (r) =>
-                r.department.toLowerCase() === department.toLowerCase() &&
-                (r.status === 'approved' || r.status === 'pending')
-            )
-          );
-        }
-      );
-    } catch {
-      onData(localRequests);
-      return () => {};
-    }
+    return subscribePartitionLeaveRequests(
+      db,
+      targetOrg,
+      () => true,
+      (merged) => {
+        const filtered = merged.filter((req) => {
+          const isActiveStatus = req.status === 'approved' || req.status === 'pending';
+          if (!isActiveStatus) return false;
+          if (includeAllDepts) return true;
+          const reqDept = String(req.department || 'General').trim().toLowerCase();
+          return reqDept === cleanDept;
+        });
+        onData(filtered);
+      },
+      'subscribeToTeamLeaves'
+    );
   },
 
   /**
@@ -1009,6 +1027,7 @@ export const leaveService = {
       leaveTypeName: reqData.leaveTypeName || 'Casual Leave',
       leave_type_name: reqData.leaveTypeName || 'Casual Leave',
       leaveColor: reqData.leaveColor || '#2563eb',
+      leaveTypeColor: reqData.leaveColor || '#2563eb',
       startDate: reqData.startDate,
       start_date: reqData.startDate,
       endDate: reqData.endDate || reqData.startDate,
@@ -1018,8 +1037,16 @@ export const leaveService = {
       days_requested: reqData.totalDays,
       reason: reqData.reason || '',
       isHalfDay: Boolean(reqData.isHalfDay),
-      dayType: reqData.isHalfDay ? 'HALF_DAY' : 'FULL_DAY',
-      day_type: reqData.isHalfDay ? 'HALF_DAY' : 'FULL_DAY',
+      dayType: reqData.isHalfDay
+        ? reqData.halfDayPeriod === 'second_half'
+          ? 'SECOND_HALF'
+          : 'FIRST_HALF'
+        : 'FULL_DAY',
+      day_type: reqData.isHalfDay
+        ? reqData.halfDayPeriod === 'second_half'
+          ? 'SECOND_HALF'
+          : 'FIRST_HALF'
+        : 'FULL_DAY',
       status: 'pending',
       status_upper: 'PENDING',
       organizationId: targetOrg,
@@ -1067,14 +1094,14 @@ export const leaveService = {
 
     try {
       await runTransaction(firestore, async (transaction) => {
-        const rootBalRef = doc(firestore, 'leave_balances', rawId);
         const orgBalRef = doc(firestore, 'organizations', targetOrg, 'leave_balances', rawId);
+        const rootBalRef = doc(firestore, 'leave_balances', rawId);
 
-        let balanceSnap = await transaction.get(rootBalRef);
-        let activeBalRef = rootBalRef;
-        if (!balanceSnap.exists()) {
-          balanceSnap = await transaction.get(orgBalRef);
-          activeBalRef = orgBalRef;
+        let balanceSnap = await transaction.get(orgBalRef);
+        let activeBalRef = orgBalRef;
+        if (!balanceSnap.exists() && targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+          balanceSnap = await transaction.get(rootBalRef);
+          activeBalRef = rootBalRef;
         }
 
         if (balanceSnap.exists()) {
@@ -1089,9 +1116,11 @@ export const leaveService = {
                 (reqData.leaveType && (b.code === reqData.leaveType.toUpperCase() || b.leaveTypeName?.toLowerCase() === reqData.leaveType.toLowerCase()))
             );
             if (item) {
-              const totalDays = item.allocatedDays + (item.carriedForwardDays || 0);
-              const available = totalDays > 0 ? Math.max(0, item.remainingDays - (item.pendingDays || 0)) : 999;
-              if (totalDays > 0 && reqData.totalDays > available) {
+              const itemCode = String(item.code || reqData.leaveTypeCode || reqData.leaveType || '').toUpperCase();
+              const isItemQuotaExempt = ['DL', 'DUTY', 'DUTY_LEAVE', 'CO', 'COMP', 'COMPENSATORY', 'UL', 'UNPAID', 'NOPAY', 'NO_PAY'].includes(itemCode);
+              const totalDays = (item.allocatedDays || 0) + (item.carriedForwardDays || 0);
+              const available = !isItemQuotaExempt && totalDays > 0 ? Math.max(0, (item.remainingDays || 0) - (item.pendingDays || 0)) : 999;
+              if (!isItemQuotaExempt && totalDays > 0 && reqData.totalDays > available) {
                 throw new Error(
                   `Insufficient ${item.leaveTypeName} balance. Available: ${available} days, Requested: ${reqData.totalDays} days.`
                 );
@@ -1112,13 +1141,13 @@ export const leaveService = {
           }
 
           balanceData.updatedAt = new Date().toISOString();
-          transaction.set(activeBalRef, cleanFirestorePayload(balanceData), { merge: true });
-          if (activeBalRef === rootBalRef) {
-            transaction.set(orgBalRef, cleanFirestorePayload(balanceData), { merge: true });
+          transaction.set(orgBalRef, cleanFirestorePayload(balanceData), { merge: true });
+          if (activeBalRef === rootBalRef || targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+            transaction.set(rootBalRef, cleanFirestorePayload(balanceData), { merge: true });
           }
         }
 
-        // Set in root leave_requests AND organizations/{orgId}/leave_requests using identical unified req_${numericId}
+        // Set in organizations/{orgId}/leave_requests (and mirror to root only for legacy default partition)
         const unifiedDocId = `req_${numericId}`;
         const requestDocRef = doc(firestore, 'leave_requests', unifiedDocId);
         const orgDocRef = doc(firestore, 'organizations', targetOrg, 'leave_requests', unifiedDocId);
@@ -1131,8 +1160,10 @@ export const leaveService = {
           numericId: numericId,
         };
 
-        transaction.set(requestDocRef, cleanFirestorePayload(unifiedPayload));
         transaction.set(orgDocRef, cleanFirestorePayload({ ...unifiedPayload, id: numericId }));
+        if (targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+          transaction.set(requestDocRef, cleanFirestorePayload(unifiedPayload));
+        }
       });
 
       return newId;
@@ -1145,7 +1176,7 @@ export const leaveService = {
   /**
    * Cancel pending leave request
    */
-  cancelLeaveRequest: async (requestId: string, userId: string): Promise<void> => {
+  cancelLeaveRequest: async (requestId: string, userId: string, orgId?: string): Promise<void> => {
     const firestore = db;
     if (!isFirebaseConfigured || !firestore) {
       await new Promise((res) => setTimeout(res, 300));
@@ -1163,22 +1194,17 @@ export const leaveService = {
 
     try {
       await runTransaction(firestore, async (transaction) => {
-        const reqDocRef = doc(firestore, 'leave_requests', requestId);
-        let reqSnap = await transaction.get(reqDocRef);
-        let reqData: any = null;
-        let isRootDoc = true;
+        const requestedOrg = normalizeOrgId(orgId);
+        const orgRef = doc(firestore, 'organizations', requestedOrg, 'leave_requests', requestId);
+        const rootDocRef = doc(firestore, 'leave_requests', requestId);
 
-        if (reqSnap.exists()) {
-          reqData = reqSnap.data();
-        } else {
-          const targetOrg = DEFAULT_ORG_ID.trim().toUpperCase();
-          const orgRef = doc(firestore, 'organizations', targetOrg, 'leave_requests', requestId);
-          const orgSnap = await transaction.get(orgRef);
-          if (orgSnap.exists()) {
-            reqData = orgSnap.data();
-            isRootDoc = false;
-          }
-        }
+        const orgSnap = await transaction.get(orgRef);
+        const rootSnap = await transaction.get(rootDocRef);
+        const reqData: any = orgSnap.exists()
+          ? orgSnap.data()
+          : rootSnap.exists()
+          ? rootSnap.data()
+          : null;
 
         if (!reqData) throw new Error('Request not found');
 
@@ -1189,20 +1215,21 @@ export const leaveService = {
 
         // Restore pending balance
         const targetBalId = String(reqData.fingerprintId || reqData.rawUserId || reqData.userId || '').replace(/^emp_/, '').trim();
-        const targetOrg = (reqData.organizationId || DEFAULT_ORG_ID).trim().toUpperCase();
+        const targetOrg = normalizeOrgId(reqData.organizationId || requestedOrg);
 
-        const rootBalRef = doc(firestore, 'leave_balances', targetBalId);
         const orgBalRef = doc(firestore, 'organizations', targetOrg, 'leave_balances', targetBalId);
+        const rootBalRef = doc(firestore, 'leave_balances', targetBalId);
 
-        let balanceSnap = await transaction.get(rootBalRef);
-        let activeBalRef = rootBalRef;
-        if (!balanceSnap.exists()) {
-          balanceSnap = await transaction.get(orgBalRef);
-          activeBalRef = orgBalRef;
+        let balanceSnap = await transaction.get(orgBalRef);
+        let activeBalRef = orgBalRef;
+        if (!balanceSnap.exists() && targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+          balanceSnap = await transaction.get(rootBalRef);
+          activeBalRef = rootBalRef;
         }
 
         if (balanceSnap.exists()) {
           const bal = balanceSnap.data() as any;
+          const reqDays = Number(reqData.totalDays ?? reqData.daysRequested ?? reqData.days_requested ?? reqData.days) || 0;
           if (Array.isArray(bal.balances)) {
             const item = bal.balances.find(
               (b: any) =>
@@ -1211,16 +1238,16 @@ export const leaveService = {
                 (reqData.leaveType && (b.code === reqData.leaveType.toUpperCase() || b.leaveTypeName?.toLowerCase() === reqData.leaveType.toLowerCase()))
             );
             if (item) {
-              item.pendingDays = Math.max(0, (item.pendingDays || 0) - reqData.totalDays);
+              item.pendingDays = Math.max(0, (item.pendingDays || 0) - reqDays);
             }
           }
           if (reqData.leaveType !== 'unpaid' && bal[reqData.leaveType]) {
-            bal[reqData.leaveType].pending = Math.max(0, (bal[reqData.leaveType].pending || 0) - reqData.totalDays);
+            bal[reqData.leaveType].pending = Math.max(0, (bal[reqData.leaveType].pending || 0) - reqDays);
           }
           bal.updatedAt = new Date().toISOString();
-          transaction.set(activeBalRef, cleanFirestorePayload(bal), { merge: true });
-          if (activeBalRef === rootBalRef) {
-            transaction.set(orgBalRef, cleanFirestorePayload(bal), { merge: true });
+          transaction.set(orgBalRef, cleanFirestorePayload(bal), { merge: true });
+          if (activeBalRef === rootBalRef || targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+            transaction.set(rootBalRef, cleanFirestorePayload(bal), { merge: true });
           }
         }
 
@@ -1235,8 +1262,10 @@ export const leaveService = {
         const cleanDocId = numId ? `req_${numId}` : requestId;
         const rootReqRef = doc(firestore, 'leave_requests', cleanDocId);
         const orgReqRef = doc(firestore, 'organizations', targetOrg, 'leave_requests', cleanDocId);
-        transaction.set(rootReqRef, cleanFirestorePayload(cancelUpdates), { merge: true });
         transaction.set(orgReqRef, cleanFirestorePayload(cancelUpdates), { merge: true });
+        if (rootSnap.exists() || targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+          transaction.set(rootReqRef, cleanFirestorePayload(cancelUpdates), { merge: true });
+        }
       });
     } catch (err: any) {
       throw new Error(err.message || 'Failed to cancel leave request');
@@ -1251,7 +1280,8 @@ export const leaveService = {
     managerId: string,
     managerName: string,
     decision: 'approved' | 'rejected',
-    comment: string = ''
+    comment: string = '',
+    orgId?: string
   ): Promise<void> => {
     const firestore = db;
     if (!isFirebaseConfigured || !firestore) {
@@ -1289,20 +1319,17 @@ export const leaveService = {
 
     try {
       await runTransaction(firestore, async (transaction) => {
-        const reqDocRef = doc(firestore, 'leave_requests', requestId);
-        let reqSnap = await transaction.get(reqDocRef);
-        let reqData: any = null;
+        const requestedOrg = normalizeOrgId(orgId);
+        const orgDocRef = doc(firestore, 'organizations', requestedOrg, 'leave_requests', requestId);
+        const rootDocRef = doc(firestore, 'leave_requests', requestId);
 
-        if (reqSnap.exists()) {
-          reqData = reqSnap.data();
-        } else {
-          const targetOrg = DEFAULT_ORG_ID.trim().toUpperCase();
-          const fallbackOrgDocRef = doc(firestore, 'organizations', targetOrg, 'leave_requests', requestId);
-          const fallbackSnap = await transaction.get(fallbackOrgDocRef);
-          if (fallbackSnap.exists()) {
-            reqData = fallbackSnap.data();
-          }
-        }
+        const orgSnap = await transaction.get(orgDocRef);
+        const rootSnap = await transaction.get(rootDocRef);
+        const reqData: any = orgSnap.exists()
+          ? orgSnap.data()
+          : rootSnap.exists()
+          ? rootSnap.data()
+          : null;
 
         if (!reqData) throw new Error('Leave request not found.');
 
@@ -1312,20 +1339,23 @@ export const leaveService = {
         }
 
         const targetBalId = String(reqData.fingerprintId || reqData.rawUserId || reqData.userId || '').replace(/^emp_/, '').trim();
-        const targetOrg = (reqData.organizationId || DEFAULT_ORG_ID).trim().toUpperCase();
+        const targetOrg = normalizeOrgId(reqData.organizationId || requestedOrg);
 
-        const rootBalRef = doc(firestore, 'leave_balances', targetBalId);
         const orgBalRef = doc(firestore, 'organizations', targetOrg, 'leave_balances', targetBalId);
+        const rootBalRef = doc(firestore, 'leave_balances', targetBalId);
 
-        let balanceSnap = await transaction.get(rootBalRef);
-        let activeBalRef = rootBalRef;
-        if (!balanceSnap.exists()) {
-          balanceSnap = await transaction.get(orgBalRef);
-          activeBalRef = orgBalRef;
+        let balanceSnap = await transaction.get(orgBalRef);
+        let activeBalRef = orgBalRef;
+        if (!balanceSnap.exists() && targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+          balanceSnap = await transaction.get(rootBalRef);
+          activeBalRef = rootBalRef;
         }
 
         if (balanceSnap.exists()) {
           const bal = balanceSnap.data() as any;
+          const reqDays = Number(reqData.totalDays ?? reqData.daysRequested ?? reqData.days_requested ?? reqData.days) || 0;
+          const reqCode = String(reqData.leaveTypeCode || reqData.leave_type_code || reqData.leaveType || '').toUpperCase();
+          const isReqQuotaExempt = ['DL', 'DUTY', 'DUTY_LEAVE', 'CO', 'COMP', 'COMPENSATORY', 'UL', 'UNPAID', 'NOPAY', 'NO_PAY'].includes(reqCode);
 
           // Update dynamic balances array
           if (Array.isArray(bal.balances)) {
@@ -1336,10 +1366,12 @@ export const leaveService = {
                 (reqData.leaveType && (b.code === reqData.leaveType.toUpperCase() || b.leaveTypeName?.toLowerCase() === reqData.leaveType.toLowerCase()))
             );
             if (item) {
-              item.pendingDays = Math.max(0, (item.pendingDays || 0) - reqData.totalDays);
-              if (decision === 'approved') {
-                item.usedDays = (item.usedDays || 0) + reqData.totalDays;
-                item.remainingDays = Math.max(0, (item.remainingDays || 0) - reqData.totalDays);
+              const itemCode = String(item.code || reqCode || '').toUpperCase();
+              const isItemQuotaExempt = isReqQuotaExempt || ['DL', 'DUTY', 'DUTY_LEAVE', 'CO', 'COMP', 'COMPENSATORY', 'UL', 'UNPAID', 'NOPAY', 'NO_PAY'].includes(itemCode);
+              item.pendingDays = Math.max(0, (item.pendingDays || 0) - reqDays);
+              if (decision === 'approved' && !isItemQuotaExempt) {
+                item.usedDays = (item.usedDays || 0) + reqDays;
+                item.remainingDays = Math.max(0, (item.remainingDays || 0) - reqDays);
               }
             }
           }
@@ -1347,20 +1379,20 @@ export const leaveService = {
           // Update legacy categories
           if (reqData.leaveType === 'unpaid') {
             if (decision === 'approved' && bal.unpaid) {
-              bal.unpaid.used = (bal.unpaid.used || 0) + reqData.totalDays;
+              bal.unpaid.used = (bal.unpaid.used || 0) + reqDays;
             }
           } else if (bal[reqData.leaveType]) {
             const cat = bal[reqData.leaveType];
-            cat.pending = Math.max(0, (cat.pending || 0) - reqData.totalDays);
-            if (decision === 'approved') {
-              cat.used = (cat.used || 0) + reqData.totalDays;
+            cat.pending = Math.max(0, (cat.pending || 0) - reqDays);
+            if (decision === 'approved' && !isReqQuotaExempt) {
+              cat.used = (cat.used || 0) + reqDays;
             }
           }
 
           bal.updatedAt = new Date().toISOString();
-          transaction.set(activeBalRef, cleanFirestorePayload(bal), { merge: true });
-          if (activeBalRef === rootBalRef) {
-            transaction.set(orgBalRef, cleanFirestorePayload(bal), { merge: true });
+          transaction.set(orgBalRef, cleanFirestorePayload(bal), { merge: true });
+          if (activeBalRef === rootBalRef || targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+            transaction.set(rootBalRef, cleanFirestorePayload(bal), { merge: true });
           }
         }
 
@@ -1384,8 +1416,10 @@ export const leaveService = {
         const cleanDocId = numId ? `req_${numId}` : requestId;
         const rootReqRef = doc(firestore, 'leave_requests', cleanDocId);
         const orgReqRef = doc(firestore, 'organizations', targetOrg, 'leave_requests', cleanDocId);
-        transaction.set(rootReqRef, cleanFirestorePayload(reviewUpdates), { merge: true });
         transaction.set(orgReqRef, cleanFirestorePayload(reviewUpdates), { merge: true });
+        if (rootSnap.exists() || targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
+          transaction.set(rootReqRef, cleanFirestorePayload(reviewUpdates), { merge: true });
+        }
       });
     } catch (err: any) {
       console.error('[Firestore] reviewLeaveRequest error:', err);

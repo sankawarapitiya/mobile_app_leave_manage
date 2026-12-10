@@ -1,15 +1,19 @@
 import React, { useState } from 'react';
 import { View, Text, StyleSheet, Image, Pressable, Modal } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Moon, Sun, Bell, Shield, User, LogOut } from 'lucide-react-native';
+import { Moon, Sun, Shield, User, LogOut } from 'lucide-react-native';
 import { useTheme } from '../theme/ThemeContext';
 import { useAuthStore } from '../store/useAuthStore';
 import { triggerHaptic } from '../utils/haptics';
+import { isManagerOrAdminUser } from '../utils/userUtils';
 
-export const AnimatedHeader: React.FC = () => {
+export const AnimatedHeader: React.FC = React.memo(() => {
   const insets = useSafeAreaInsets();
   const { colors, typography, isDark, toggleTheme, borderRadius, elevation } = useTheme();
-  const { user, activeRole, switchRole, logout, currentOrgName } = useAuthStore();
+  const user = useAuthStore((s) => s.user);
+  const activeRole = useAuthStore((s) => s.activeRole);
+  const logout = useAuthStore((s) => s.logout);
+  const currentOrgName = useAuthStore((s) => s.currentOrgName);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
 
   const getGreeting = () => {
@@ -19,20 +23,8 @@ export const AnimatedHeader: React.FC = () => {
     return 'Good evening';
   };
 
-  const isUserAdmin =
-    (user?.designation || '').toLowerCase().includes('admin') ||
-    (user?.role || '').toLowerCase() === 'manager' ||
-    (user?.designation || '').toLowerCase().includes('manager');
-
-  const handleRoleToggle = () => {
-    if (isUserAdmin) {
-      // Admin is strictly locked to Manager view
-      return;
-    }
-    triggerHaptic.medium();
-    const nextRole = activeRole === 'employee' ? 'manager' : 'employee';
-    switchRole(nextRole);
-  };
+  const isUserAdmin = isManagerOrAdminUser(user);
+  const showManagerBadge = isUserAdmin || activeRole === 'manager';
 
   const handleThemeToggle = () => {
     triggerHaptic.selection();
@@ -102,24 +94,22 @@ export const AnimatedHeader: React.FC = () => {
 
         {/* Right Controls: Role Badge & Theme Switch */}
         <View style={styles.controlsRow}>
-          {/* Role Badge (Locked to Manager View for Admin) */}
-          <Pressable
-            onPress={handleRoleToggle}
-            disabled={isUserAdmin}
+          {/* Role Badge (Locked per user role) */}
+          <View
+            accessibilityLabel={isUserAdmin ? 'Admin View' : 'Staff View'}
             style={[
               styles.rolePill,
               {
-                backgroundColor:
-                  activeRole === 'manager' || isUserAdmin
-                    ? colors.primaryLight
-                    : colors.surfaceSubtle,
+                backgroundColor: showManagerBadge
+                  ? colors.primaryLight
+                  : colors.surfaceSubtle,
                 borderColor: colors.border,
                 borderRadius: borderRadius.full,
-                opacity: isUserAdmin ? 0.95 : 1,
+                opacity: 0.95,
               },
             ]}
           >
-            {activeRole === 'manager' || isUserAdmin ? (
+            {showManagerBadge ? (
               <Shield size={12} color="#FFFFFF" strokeWidth={2.5} />
             ) : (
               <User size={12} color={colors.textSecondary} strokeWidth={2.5} />
@@ -128,19 +118,16 @@ export const AnimatedHeader: React.FC = () => {
               style={[
                 typography.caption,
                 {
-                  color:
-                    activeRole === 'manager' || isUserAdmin
-                      ? '#FFFFFF'
-                      : colors.textSecondary,
+                  color: showManagerBadge ? '#FFFFFF' : colors.textSecondary,
                   fontWeight: '700',
                   fontSize: 11,
                   textTransform: 'capitalize',
                 },
               ]}
             >
-              {isUserAdmin ? 'Admin View' : activeRole}
+              {isUserAdmin ? 'Admin View' : 'Staff'}
             </Text>
-          </Pressable>
+          </View>
 
           {/* Theme Toggle Button */}
           <Pressable
@@ -259,7 +246,9 @@ export const AnimatedHeader: React.FC = () => {
       </Modal>
     </View>
   );
-};
+});
+
+AnimatedHeader.displayName = 'AnimatedHeader';
 
 const styles = StyleSheet.create({
   container: {

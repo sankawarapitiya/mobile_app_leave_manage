@@ -16,9 +16,11 @@ import { LeaveHistoryScreen } from '../screens/main/LeaveHistoryScreen';
 import { TeamCalendarScreen } from '../screens/main/TeamCalendarScreen';
 import { ManagerApprovalsScreen } from '../screens/main/ManagerApprovalsScreen';
 import { ProfileScreen } from '../screens/main/ProfileScreen';
+import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../theme/ThemeContext';
 import { useAuthStore } from '../store/useAuthStore';
 import { triggerHaptic } from '../utils/haptics';
+import { isManagerOrAdminUser } from '../utils/userUtils';
 
 export type MainTabParamList = {
   Dashboard: undefined;
@@ -33,15 +35,13 @@ const Tab = createBottomTabNavigator<MainTabParamList>();
 
 export const MainTabNavigator: React.FC = () => {
   const insets = useSafeAreaInsets();
-  const { colors, isDark } = useTheme();
-  const { activeRole, user } = useAuthStore();
+  const { colors } = useTheme();
+  const { activeRole, user } = useAuthStore(
+    useShallow((s) => ({ activeRole: s.activeRole, user: s.user }))
+  );
 
-  const isUserAdmin =
-    (user?.designation || '').toLowerCase().includes('admin') ||
-    (user?.role || '').toLowerCase() === 'manager' ||
-    (user?.designation || '').toLowerCase().includes('manager');
+  const isUserAdmin = isManagerOrAdminUser(user);
 
-  const isAndroid = Platform.OS === 'android';
   const isIos = Platform.OS === 'ios';
 
   // Dynamic bottom padding ensuring Android system navigation bar (3-button / gesture) & iOS Home Indicator never overlap tab items

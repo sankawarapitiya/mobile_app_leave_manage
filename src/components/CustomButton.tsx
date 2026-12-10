@@ -31,7 +31,7 @@ interface CustomButtonProps {
   textStyle?: StyleProp<TextStyle>;
 }
 
-export const CustomButton: React.FC<CustomButtonProps> = ({
+export const CustomButton: React.FC<CustomButtonProps> = React.memo(({
   title,
   onPress,
   variant = 'primary',
@@ -47,17 +47,17 @@ export const CustomButton: React.FC<CustomButtonProps> = ({
 
   const animatedStyle = useAnimatedStyle(() => {
     return {
-      transform: [{ scale: scale.value }],
+      transform: [{ scale: scale.get() }],
     };
   });
 
   const handlePressIn = () => {
     if (disabled || loading) return;
-    scale.value = withSpring(0.96, { damping: 15, stiffness: 300 });
+    scale.set(withSpring(0.96, { damping: 15, stiffness: 300 }));
   };
 
   const handlePressOut = () => {
-    scale.value = withSpring(1, { damping: 15, stiffness: 300 });
+    scale.set(withSpring(1, { damping: 15, stiffness: 300 }));
   };
 
   const handlePress = () => {
@@ -110,6 +110,9 @@ export const CustomButton: React.FC<CustomButtonProps> = ({
   if (isPrimary && !disabled) {
     return (
       <AnimatedPressable
+        accessibilityRole="button"
+        accessibilityLabel={title}
+        accessibilityState={{ disabled: disabled || loading, busy: loading }}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
         onPress={handlePress}
@@ -141,6 +144,9 @@ export const CustomButton: React.FC<CustomButtonProps> = ({
 
   return (
     <AnimatedPressable
+      accessibilityRole="button"
+      accessibilityLabel={title}
+      accessibilityState={{ disabled: disabled || loading, busy: loading }}
       onPressIn={handlePressIn}
       onPressOut={handlePressOut}
       onPress={handlePress}
@@ -172,7 +178,9 @@ export const CustomButton: React.FC<CustomButtonProps> = ({
       {buttonContent}
     </AnimatedPressable>
   );
-};
+});
+
+CustomButton.displayName = 'CustomButton';
 
 const styles = StyleSheet.create({
   base: {

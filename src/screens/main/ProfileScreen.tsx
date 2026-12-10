@@ -6,50 +6,136 @@ import {
   ScrollView,
   Image,
   Pressable,
-  Alert,
   Modal,
+  ActivityIndicator,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   User,
   Shield,
-  Briefcase,
-  Moon,
-  Sun,
-  Database,
   LogOut,
-  RefreshCw,
   Mail,
   Building,
   Building2,
   CheckCircle2,
-  Fingerprint,
   Users,
   ChevronRight,
+  RefreshCw,
+  UploadCloud,
+  HardDrive,
+  DownloadCloud,
+  FolderDown,
+  ExternalLink,
 } from 'lucide-react-native';
+import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
-import { leaveService } from '../../services/firebase/leaveService';
 import { CustomButton } from '../../components/CustomButton';
 import { triggerHaptic } from '../../utils/haptics';
+import { isManagerOrAdminUser } from '../../utils/userUtils';
+import { AppUpdateInfo } from '../../types';
+import {
+  checkForAppUpdate,
+  oneClickUpdate,
+  openReleasesFolder,
+  CURRENT_APP_VERSION,
+  CURRENT_VERSION_CODE,
+} from '../../services/updateService';
+import { AppUpdateModal } from '../../components/AppUpdateModal';
+import { PublishUpdateModal } from '../../components/PublishUpdateModal';
 
 export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
-  const { colors, typography, borderRadius, isDark, colorSchemeMode, setColorSchemeMode, elevation } =
+  const { colors, typography, borderRadius, colorSchemeMode, setColorSchemeMode, elevation } =
     useTheme();
   const {
     user,
-    activeRole,
     logout,
     currentOrgId,
     currentOrgName,
-  } = useAuthStore();
+  } = useAuthStore(
+    useShallow((s) => ({
+      user: s.user,
+      logout: s.logout,
+      currentOrgId: s.currentOrgId,
+      currentOrgName: s.currentOrgName,
+    }))
+  );
   const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
 
-  const isManager =
-    (user?.designation || '').toLowerCase().includes('admin') ||
-    (user?.role || '').toLowerCase() === 'manager' ||
-    (user?.designation || '').toLowerCase().includes('manager');
+  // App Update states
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [oneClickUpdating, setOneClickUpdating] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [showPublishModal, setShowPublishModal] = useState(false);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<{
+    type: 'latest' | 'available' | 'error';
+    text: string;
+  } | null>(null);
+
+  const isManager = isManagerOrAdminUser(user);
+  const targetOrg = currentOrgId || user?.orgId;
+
+  const handleOneClickUpdate = async () => {
+    triggerHaptic.medium();
+    setOneClickUpdating(true);
+    setUpdateStatusMsg(null);
+    try {
+      const res = await oneClickUpdate(targetOrg, (progress, written, total) => {
+      const mb = (written / (1024 * 1024)).toFixed(1);
+      const totalMb = total > 0 ? (total / (1024 * 1024)).toFixed(1) : '?';
+      setUpdateStatusMsg({
+        type: 'latest',
+        text: `Downloading APK: ${mb}MB / ${totalMb}MB (${Math.round(progress * 100)}%)...`,
+      });
+    });
+      triggerHaptic.success();
+      setUpdateStatusMsg({
+        type: 'latest',
+        text: res.message,
+      });
+    } catch (err: any) {
+      triggerHaptic.error();
+      setUpdateStatusMsg({
+        type: 'error',
+        text: err?.message || 'Unable to update from AttendanceApp_Releases.',
+      });
+    } finally {
+      setOneClickUpdating(false);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    triggerHaptic.selection();
+    setCheckingUpdate(true);
+    setUpdateStatusMsg(null);
+    try {
+      const res = await checkForAppUpdate(currentOrgId || user?.orgId);
+      setCheckingUpdate(false);
+      if (res.isUpdateAvailable && res.updateInfo) {
+        setUpdateInfo(res.updateInfo);
+        setShowUpdateModal(true);
+        triggerHaptic.success();
+      } else if (res.error) {
+        setUpdateStatusMsg({ type: 'error', text: res.error });
+        triggerHaptic.error();
+      } else {
+        setUpdateStatusMsg({
+          type: 'latest',
+          text: `You are running the latest version (v${CURRENT_APP_VERSION} Build ${CURRENT_VERSION_CODE}).`,
+        });
+        triggerHaptic.success();
+      }
+    } catch (err: any) {
+      setCheckingUpdate(false);
+      setUpdateStatusMsg({
+        type: 'error',
+        text: err?.message || 'Failed to check for updates.',
+      });
+      triggerHaptic.error();
+    }
+  };
 
   const handleSignOut = () => {
     triggerHaptic.medium();
@@ -333,6 +419,190 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
           </View>
         </View>
 
+        {/* App Updates & Version */}
+        <View style={styles.section}>
+          <Text style={[typography.subtitle1, { color: colors.textPrimary, marginBottom: 8 }]}>
+            App Updates & System
+          </Text>
+
+          <View
+            style={[
+              styles.updateCard,
+              {
+                backgroundColor: colors.card,
+                borderColor: colors.border,
+                borderRadius: borderRadius.md,
+              },
+            ]}
+          >
+            <View style={styles.updateCardHeader}>
+              <View
+                style={[
+                  styles.updateIconWrap,
+                  {
+                    backgroundColor: colors.primaryLight + '20',
+                    borderRadius: borderRadius.sm,
+                  },
+                ]}
+              >
+                <HardDrive size={20} color={colors.primary} />
+              </View>
+
+              <View style={{ flex: 1, marginLeft: 10 }}>
+                <Text
+                  style={[
+                    typography.subtitle2,
+                    { color: colors.textPrimary, fontWeight: '700' },
+                  ]}
+                >
+                  Attendance Mobile App
+                </Text>
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                  v{CURRENT_APP_VERSION} (Build {CURRENT_VERSION_CODE}) • Google Drive APK
+                </Text>
+              </View>
+
+              <Pressable
+                onPress={handleCheckUpdate}
+                disabled={checkingUpdate}
+                style={[
+                  styles.checkUpdateBtn,
+                  {
+                    backgroundColor: colors.primary,
+                    borderRadius: borderRadius.sm,
+                    opacity: checkingUpdate ? 0.7 : 1,
+                  },
+                ]}
+              >
+                {checkingUpdate ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <>
+                    <RefreshCw size={13} color="#FFFFFF" />
+                    <Text style={[typography.caption, { color: '#FFFFFF', fontWeight: '700' }]}>
+                      Check
+                    </Text>
+                  </>
+                )}
+              </Pressable>
+            </View>
+
+            {/* One-Click Update Button from Google Drive AttendanceApp_Releases */}
+            <Pressable
+              onPress={handleOneClickUpdate}
+              disabled={oneClickUpdating}
+              style={[
+                styles.oneClickUpdateBtn,
+                {
+                  backgroundColor: colors.primary,
+                  borderRadius: borderRadius.sm,
+                  opacity: oneClickUpdating ? 0.7 : 1,
+                  ...elevation.sm,
+                  shadowColor: colors.primary,
+                },
+              ]}
+            >
+              {oneClickUpdating ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <>
+                  <DownloadCloud size={16} color="#FFFFFF" strokeWidth={2.5} />
+                  <Text style={[typography.subtitle2, { color: '#FFFFFF', fontWeight: '700' }]}>
+                    One-Click Update (AttendanceApp_Releases)
+                  </Text>
+                </>
+              )}
+            </Pressable>
+
+            {/* Quick Link to Browse AttendanceApp_Releases in Google Drive */}
+            <Pressable
+              onPress={() => openReleasesFolder()}
+              style={[
+                styles.driveFolderLinkBtn,
+                {
+                  backgroundColor: colors.surfaceSubtle,
+                  borderColor: colors.border,
+                  borderRadius: borderRadius.sm,
+                },
+              ]}
+            >
+              <FolderDown size={14} color={colors.textSecondary} />
+              <Text
+                style={[
+                  typography.caption,
+                  { color: colors.textSecondary, fontWeight: '600', flex: 1 },
+                ]}
+              >
+                Browse AttendanceApp_Releases Folder
+              </Text>
+              <ExternalLink size={12} color={colors.textTertiary} />
+            </Pressable>
+
+            {updateStatusMsg && (
+              <View
+                style={[
+                  styles.updateStatusBanner,
+                  {
+                    backgroundColor:
+                      updateStatusMsg.type === 'latest'
+                        ? colors.primaryLight + '15'
+                        : colors.dangerBg,
+                    borderColor:
+                      updateStatusMsg.type === 'latest' ? colors.primary : colors.danger,
+                    borderRadius: borderRadius.xs,
+                  },
+                ]}
+              >
+                <CheckCircle2
+                  size={14}
+                  color={updateStatusMsg.type === 'latest' ? colors.primary : colors.danger}
+                />
+                <Text
+                  style={[
+                    typography.caption,
+                    {
+                      color:
+                        updateStatusMsg.type === 'latest' ? colors.primary : colors.danger,
+                      fontWeight: '600',
+                      flex: 1,
+                    },
+                  ]}
+                >
+                  {updateStatusMsg.text}
+                </Text>
+              </View>
+            )}
+
+            {/* Manager / Admin: Option to publish a new APK link */}
+            {isManager && (
+              <Pressable
+                onPress={() => {
+                  triggerHaptic.selection();
+                  setShowPublishModal(true);
+                }}
+                style={[
+                  styles.publishUpdateBtn,
+                  {
+                    backgroundColor: colors.surfaceSubtle,
+                    borderColor: colors.border,
+                    borderRadius: borderRadius.sm,
+                  },
+                ]}
+              >
+                <UploadCloud size={16} color={colors.primary} />
+                <Text
+                  style={[
+                    typography.caption,
+                    { color: colors.textPrimary, fontWeight: '700' },
+                  ]}
+                >
+                  Publish New APK Update (Google Drive)
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        </View>
+
         {/* Sign Out */}
         <View style={styles.section}>
           <CustomButton
@@ -425,6 +695,24 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
           </View>
         </View>
       </Modal>
+
+      {/* App Update Download Modal */}
+      <AppUpdateModal
+        visible={showUpdateModal}
+        updateInfo={updateInfo}
+        onClose={() => setShowUpdateModal(false)}
+      />
+
+      {/* Manager Publish Update Modal */}
+      <PublishUpdateModal
+        visible={showPublishModal}
+        orgId={currentOrgId || user?.orgId || ''}
+        adminEmail={user?.email}
+        onClose={() => setShowPublishModal(false)}
+        onSuccess={() => {
+          handleCheckUpdate();
+        }}
+      />
     </View>
   );
 };
@@ -578,5 +866,60 @@ const styles = StyleSheet.create({
     height: 36,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  updateCard: {
+    padding: 16,
+    borderWidth: 1,
+    gap: 12,
+  },
+  updateCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  updateIconWrap: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkUpdateBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  oneClickUpdateBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    marginTop: 2,
+  },
+  driveFolderLinkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+  },
+  updateStatusBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    padding: 8,
+    borderWidth: 1,
+  },
+  publishUpdateBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 10,
+    borderWidth: 1,
+    marginTop: 4,
   },
 });

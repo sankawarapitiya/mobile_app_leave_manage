@@ -99,7 +99,7 @@ export const ForgotPasswordScreen: React.FC<{ navigation: any }> = ({ navigation
             <Text
               style={[typography.body1, { color: colors.textSecondary, marginTop: 8, marginBottom: 24 }]}
             >
-              Enter your work email address and we'll send you a link to reset your credentials.
+              Enter your work email address and we&apos;ll send you a link to reset your credentials.
             </Text>
 
             {errorMsg ? (

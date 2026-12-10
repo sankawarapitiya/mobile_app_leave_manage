@@ -24,7 +24,7 @@ interface LeaveRequestCardProps {
   onReject?: (requestId: string) => void;
 }
 
-export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = ({
+export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
   request,
   index,
   isManagerView = false,
@@ -43,7 +43,7 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = ({
 
   return (
     <Animated.View
-      entering={FadeInDown.delay(index * 60).springify()}
+      entering={FadeInDown.delay(Math.min(index, 6) * 45).springify()}
       style={[
         styles.card,
         {
@@ -169,7 +169,7 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = ({
             { color: colors.textSecondary },
           ]}
         >
-          "{request.reason}"
+          &ldquo;{request.reason}&rdquo;
         </Text>
       ) : null}
 
@@ -267,7 +267,9 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = ({
       )}
     </Animated.View>
   );
-};
+});
+
+LeaveRequestCard.displayName = 'LeaveRequestCard';
 
 const styles = StyleSheet.create({
   card: {

@@ -1,18 +1,30 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import { View, StyleSheet } from 'react-native';
 import { NavigationContainer } from '@react-navigation/native';
+import { useShallow } from 'zustand/react/shallow';
 import { useAuthStore } from '../store/useAuthStore';
 import { AuthNavigator } from './AuthNavigator';
 import { MainTabNavigator } from './MainTabNavigator';
 import { SplashScreen } from '../components/SplashScreen';
 
 export const AppNavigator: React.FC = () => {
-  const { isAuthenticated, isLoading, initialize, currentOrgName } = useAuthStore();
+  const { isAuthenticated, isLoading, initialize, currentOrgName } = useAuthStore(
+    useShallow((s) => ({
+      isAuthenticated: s.isAuthenticated,
+      isLoading: s.isLoading,
+      initialize: s.initialize,
+      currentOrgName: s.currentOrgName,
+    }))
+  );
   const [splashFinished, setSplashFinished] = useState(false);
+
+  const handleSplashComplete = useCallback(() => {
+    setSplashFinished(true);
+  }, []);
 
   useEffect(() => {
     initialize();
-  }, []);
+  }, [initialize]);
 
   return (
     <View style={styles.root}>
@@ -23,7 +35,7 @@ export const AppNavigator: React.FC = () => {
       {!splashFinished && (
         <SplashScreen
           isReady={!isLoading}
-          onAnimationComplete={() => setSplashFinished(true)}
+          onAnimationComplete={handleSplashComplete}
           orgName={currentOrgName || 'Divisional Secretariat Office'}
         />
       )}

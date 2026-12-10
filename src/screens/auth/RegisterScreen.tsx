@@ -8,10 +8,9 @@ import {
   KeyboardAvoidingView,
   Platform,
   ScrollView,
-  ActivityIndicator,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useForm, Controller } from 'react-hook-form';
+import { useForm, Controller, useWatch } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import * as z from 'zod';
 import {
@@ -75,7 +74,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
     control,
     handleSubmit,
     setValue,
-    watch,
+    getValues,
     formState: { errors },
   } = useForm<RegisterFormData>({
     resolver: zodResolver(registerSchema),
@@ -89,7 +88,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
     },
   });
 
-  const watchFingerprintId = watch('fingerprintId');
+  const watchFingerprintId = useWatch({ control, name: 'fingerprintId' });
 
   useEffect(() => {
     let isCancelled = false;
@@ -106,7 +105,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
           setTerminalEmployee(emp);
           if (emp) {
             triggerHaptic.selection();
-            if (emp.name && !watch('fullName')) {
+            if (emp.name && !getValues('fullName')) {
               setValue('fullName', emp.name, { shouldValidate: true });
             }
             if (emp.department) {
@@ -115,14 +114,14 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             if (emp.role) {
               setValue('designation', emp.role, { shouldValidate: true });
             }
-            if (!watch('email')) {
+            if (!getValues('email')) {
               const safeSlug = (emp.name || '')
                 .toLowerCase()
                 .replace(/[^a-z0-9]/g, '')
                 .slice(0, 15) || `emp${emp.userId}`;
               setValue('email', `${safeSlug}@lunugamwehera.gov.lk`, { shouldValidate: true });
             }
-            if (!watch('password')) {
+            if (!getValues('password')) {
               setValue('password', '123456', { shouldValidate: true });
             }
           }
@@ -139,7 +138,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
       isCancelled = true;
       clearTimeout(timer);
     };
-  }, [watchFingerprintId, currentOrgId]);
+  }, [watchFingerprintId, currentOrgId, lookupTerminalEmployee, setValue, getValues]);
 
   const onInvalid = (formErrors: any) => {
     triggerHaptic.error();
@@ -379,7 +378,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
               </View>
             ) : watchFingerprintId ? (
               <Text style={[typography.caption, { color: colors.textTertiary, marginTop: 4 }]}>
-                Biometric attendance punches matching ID "{watchFingerprintId}" will automatically link to this account
+                Biometric attendance punches matching ID &ldquo;{watchFingerprintId}&rdquo; will automatically link to this account
               </Text>
             ) : null}
           </View>

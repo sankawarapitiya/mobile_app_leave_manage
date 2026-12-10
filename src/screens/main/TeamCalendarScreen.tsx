@@ -1,12 +1,14 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   ScrollView,
+  FlatList,
   Image,
   Pressable,
   TextInput,
+  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Calendar as CalendarPicker } from 'react-native-calendars';
@@ -15,17 +17,17 @@ import {
   CalendarCheck,
   Building2,
   Search,
-  UserCheck,
-  Briefcase,
-  IdCard,
+  X,
 } from 'lucide-react-native';
+import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import { leaveService } from '../../services/firebase/leaveService';
 import { LeaveRequest } from '../../types';
-import { formatDate, toISODateString } from '../../utils/dateUtils';
+import { formatDate, parseISODate, toISODateString } from '../../utils/dateUtils';
 import { triggerHaptic } from '../../utils/haptics';
 import { palette } from '../../theme/colors';
+import { isManagerOrAdminUser } from '../../utils/userUtils';
 
 interface OrgEmployeeItem {
   id: string;
@@ -41,7 +43,14 @@ interface OrgEmployeeItem {
 export const TeamCalendarScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
   const { colors, typography, borderRadius } = useTheme();
-  const { user, currentOrgId, currentOrgName } = useAuthStore();
+  const { user, activeRole, currentOrgId, currentOrgName } = useAuthStore(
+    useShallow((s) => ({
+      user: s.user,
+      activeRole: s.activeRole,
+      currentOrgId: s.currentOrgId,
+      currentOrgName: s.currentOrgName,
+    }))
+  );
 
   const [activeTab, setActiveTab] = useState<'calendar' | 'directory'>('calendar');
   const [teamRequests, setTeamRequests] = useState<LeaveRequest[]>([]);
@@ -52,10 +61,16 @@ export const TeamCalendarScreen: React.FC = () => {
   );
 
   const userDept = user?.department || 'General';
+  const isManagerView = activeRole === 'manager' || isManagerOrAdminUser(user);
 
   useEffect(() => {
-    // 1. Subscribe to department team leaves
-    const unsubLeaves = leaveService.subscribeToTeamLeaves(userDept, setTeamRequests);
+    // 1. Subscribe to partition team leaves (managers see org-wide schedule)
+    const targetDept = isManagerView || userDept.toLowerCase() === 'administration' ? 'ALL' : userDept;
+    const unsubLeaves = leaveService.subscribeToTeamLeaves(
+      targetDept,
+      setTeamRequests,
+      currentOrgId
+    );
 
     // 2. Subscribe to organization employee directory
     const unsubEmployees = leaveService.subscribeToOrganizationEmployees(
@@ -67,39 +82,40 @@ export const TeamCalendarScreen: React.FC = () => {
       unsubLeaves();
       unsubEmployees();
     };
-  }, [userDept, currentOrgId]);
+  }, [userDept, isManagerView, currentOrgId]);
 
-  // Build calendar marks for days with approved team leaves
+  // Build calendar marks for every day spanned by approved team leaves
   const markedDates = useMemo(() => {
     const marks: Record<string, any> = {};
 
     teamRequests.forEach((req) => {
+      if (!req.startDate) return;
       const dotColor = palette.leaveTypes[req.leaveType]?.color || colors.primary;
-      marks[req.startDate] = {
-        marked: true,
-        dotColor,
-        selected: req.startDate === selectedDate,
-        selectedColor: colors.primary,
-      };
-      if (req.endDate && req.endDate !== req.startDate) {
-        marks[req.endDate] = {
-          marked: true,
-          dotColor,
-          selected: req.endDate === selectedDate,
-          selectedColor: colors.primary,
-        };
+      const start = parseISODate(req.startDate);
+      const end = req.endDate ? parseISODate(req.endDate) : start;
+      if (isNaN(start.getTime())) return;
+
+      const maxEnd = !isNaN(end.getTime()) && end >= start ? end : start;
+      const cursor = new Date(start);
+      let steps = 0;
+      while (cursor <= maxEnd && steps < 60) {
+        const iso = toISODateString(cursor);
+        if (!marks[iso]) {
+          marks[iso] = { marked: true, dotColor };
+        }
+        cursor.setDate(cursor.getDate() + 1);
+        steps += 1;
       }
     });
 
-    if (!marks[selectedDate]) {
-      marks[selectedDate] = {
-        selected: true,
-        selectedColor: colors.primary,
-      };
-    }
+    marks[selectedDate] = {
+      ...(marks[selectedDate] || {}),
+      selected: true,
+      selectedColor: colors.primary,
+    };
 
     return marks;
-  }, [teamRequests, selectedDate, colors]);
+  }, [teamRequests, selectedDate, colors.primary]);
 
   // Who is on leave on selectedDate?
   const membersOnLeave = useMemo(() => {
@@ -120,6 +136,78 @@ export const TeamCalendarScreen: React.FC = () => {
         (emp.employeeServiceId && emp.employeeServiceId.toLowerCase().includes(q))
     );
   }, [orgEmployees, searchQuery]);
+
+  const employeeKeyExtractor = useCallback(
+    (emp: OrgEmployeeItem) => String(emp.id || emp.userId || emp.name || ''),
+    []
+  );
+
+  const renderEmployeeRow = useCallback(
+    ({ item: emp }: { item: OrgEmployeeItem }) => (
+      <View
+        style={[
+          styles.employeeRowCard,
+          {
+            backgroundColor: colors.card,
+            borderColor: colors.border,
+            borderRadius: borderRadius.md,
+            marginBottom: 8,
+          },
+        ]}
+      >
+        <View style={[styles.avatarFallback, { backgroundColor: colors.primaryLight }]}>
+          <Text style={styles.avatarText}>
+            {emp.name ? emp.name.charAt(0) : 'E'}
+          </Text>
+        </View>
+
+        <View style={{ flex: 1 }}>
+          <Text style={[typography.subtitle2, { color: colors.textPrimary }]} numberOfLines={1}>
+            {emp.name || `User ID #${emp.userId}`}
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2 }}>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              {emp.department || 'General'}
+            </Text>
+            {emp.employeeServiceId && (
+              <Text style={[typography.caption, { color: colors.primary, fontWeight: '600' }]}>
+                • {emp.employeeServiceId}
+              </Text>
+            )}
+          </View>
+        </View>
+
+        <View style={{ alignItems: 'flex-end', gap: 4 }}>
+          <View
+            style={[
+              styles.statusPill,
+              {
+                backgroundColor: emp.isActive !== false ? colors.successBg : colors.surfaceSubtle,
+                borderRadius: borderRadius.full,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                typography.caption,
+                {
+                  color: emp.isActive !== false ? colors.success : colors.textTertiary,
+                  fontWeight: '700',
+                  fontSize: 10,
+                },
+              ]}
+            >
+              {emp.isActive !== false ? 'ACTIVE' : 'INACTIVE'}
+            </Text>
+          </View>
+          <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 11 }]}>
+            ID: {emp.userId || emp.id}
+          </Text>
+        </View>
+      </View>
+    ),
+    [colors, typography, borderRadius]
+  );
 
   return (
     <View
@@ -151,7 +239,7 @@ export const TeamCalendarScreen: React.FC = () => {
         </View>
 
         <Text style={[typography.body2, { color: colors.textSecondary, marginTop: 2 }]}>
-          Partition: {currentOrgId} • {orgEmployees.length || 202} active staff
+          Partition: {currentOrgId} • {orgEmployees.length} active staff
         </Text>
 
         {/* Segmented Mode Selector */}
@@ -233,7 +321,7 @@ export const TeamCalendarScreen: React.FC = () => {
                 },
               ]}
             >
-              Staff Directory ({orgEmployees.length || 202})
+              Staff Directory ({orgEmployees.length})
             </Text>
           </Pressable>
         </View>
@@ -380,8 +468,8 @@ export const TeamCalendarScreen: React.FC = () => {
           </View>
         </ScrollView>
       ) : (
-        /* Staff Directory Tab */
-        <ScrollView contentContainerStyle={{ paddingBottom: insets.bottom + 100 }}>
+        /* Staff Directory Tab (Virtualized FlatList for full staff directory) */
+        <View style={{ flex: 1 }}>
           {/* Search Box */}
           <View
             style={[
@@ -400,79 +488,33 @@ export const TeamCalendarScreen: React.FC = () => {
               value={searchQuery}
               onChangeText={setSearchQuery}
               style={[typography.body2, { flex: 1, color: colors.textPrimary, paddingVertical: 4 }]}
+              returnKeyType="search"
             />
+            {searchQuery.length > 0 && (
+              <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
+                <X size={16} color={colors.textTertiary} />
+              </Pressable>
+            )}
           </View>
 
           <Text style={[typography.caption, { color: colors.textSecondary, marginBottom: 12 }]}>
             Showing {filteredEmployees.length} of {orgEmployees.length} registered employees
           </Text>
 
-          <View style={{ gap: 8 }}>
-            {filteredEmployees.slice(0, 50).map((emp) => (
-              <View
-                key={emp.id || emp.userId}
-                style={[
-                  styles.employeeRowCard,
-                  {
-                    backgroundColor: colors.card,
-                    borderColor: colors.border,
-                    borderRadius: borderRadius.md,
-                  },
-                ]}
-              >
-                <View style={[styles.avatarFallback, { backgroundColor: colors.primaryLight }]}>
-                  <Text style={styles.avatarText}>
-                    {emp.name ? emp.name.charAt(0) : 'E'}
-                  </Text>
-                </View>
-
-                <View style={{ flex: 1 }}>
-                  <Text style={[typography.subtitle2, { color: colors.textPrimary }]} numberOfLines={1}>
-                    {emp.name || `User ID #${emp.userId}`}
-                  </Text>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2 }}>
-                    <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                      {emp.department || 'General'}
-                    </Text>
-                    {emp.employeeServiceId && (
-                      <Text style={[typography.caption, { color: colors.primary, fontWeight: '600' }]}>
-                        • {emp.employeeServiceId}
-                      </Text>
-                    )}
-                  </View>
-                </View>
-
-                <View style={{ alignItems: 'flex-end', gap: 4 }}>
-                  <View
-                    style={[
-                      styles.statusPill,
-                      {
-                        backgroundColor: emp.isActive !== false ? colors.successBg : colors.surfaceSubtle,
-                        borderRadius: borderRadius.full,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        typography.caption,
-                        {
-                          color: emp.isActive !== false ? colors.success : colors.textTertiary,
-                          fontWeight: '700',
-                          fontSize: 10,
-                        },
-                      ]}
-                    >
-                      {emp.isActive !== false ? 'ACTIVE' : 'INACTIVE'}
-                    </Text>
-                  </View>
-                  <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 11 }]}>
-                    ID: {emp.userId || emp.id}
-                  </Text>
-                </View>
-              </View>
-            ))}
-          </View>
-        </ScrollView>
+          <FlatList
+            data={filteredEmployees}
+            keyExtractor={employeeKeyExtractor}
+            renderItem={renderEmployeeRow}
+            showsVerticalScrollIndicator={false}
+            initialNumToRender={15}
+            maxToRenderPerBatch={20}
+            windowSize={7}
+            removeClippedSubviews={Platform.OS === 'android'}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
+            contentContainerStyle={{ paddingBottom: insets.bottom + 100 }}
+          />
+        </View>
       )}
     </View>
   );

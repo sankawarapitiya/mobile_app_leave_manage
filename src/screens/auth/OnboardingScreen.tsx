@@ -3,7 +3,6 @@ import {
   View,
   Text,
   StyleSheet,
-  Dimensions,
   Pressable,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -11,8 +10,6 @@ import { CalendarCheck, ShieldCheck, Users, ArrowRight } from 'lucide-react-nati
 import { useTheme } from '../../theme/ThemeContext';
 import { CustomButton } from '../../components/CustomButton';
 import { triggerHaptic } from '../../utils/haptics';
-
-const { width } = Dimensions.get('window');
 
 interface Slide {
   id: string;

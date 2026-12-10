@@ -14,8 +14,6 @@ import {
   getDocs,
   limit,
   orderBy,
-  updateDoc,
-  deleteDoc,
   onSnapshot,
   Unsubscribe,
 } from 'firebase/firestore';
@@ -29,11 +27,62 @@ import {
   EmployeeMobileAccess,
 } from '../../types';
 import { MOCK_USERS } from '../mock/mockData';
+import {
+  DEFAULT_SHIFT_CONFIG,
+  WorkingShiftConfig,
+  MonthlyShiftCounters,
+  normalizeShiftConfig,
+  evaluateDailyAttendance,
+} from '../../utils/shiftRules';
+
+const orgShiftCache: Record<string, WorkingShiftConfig> = {};
 
 export const DEFAULT_ORG_ID =
   process.env.EXPO_PUBLIC_DEFAULT_ORG_ID || 'DSOFFICE_LUNUGAMWEHERA';
 export const DEFAULT_ORG_NAME =
   process.env.EXPO_PUBLIC_DEFAULT_ORG_NAME || 'DS Office Lunugamwehera';
+
+class AuthValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthValidationError';
+  }
+}
+
+export const normalizeOrgId = (orgId?: string): string =>
+  (orgId || DEFAULT_ORG_ID).trim().toUpperCase();
+
+const isAdminOrManagerIdentifier = (userId: string): boolean => {
+  const cleanUserId = String(userId || '').trim();
+  return (
+    !cleanUserId ||
+    cleanUserId === 'admin' ||
+    cleanUserId === 'manager' ||
+    cleanUserId.startsWith('admin') ||
+    cleanUserId.startsWith('manager') ||
+    cleanUserId.startsWith('usr_')
+  );
+};
+
+const mapAttendanceDocToRecord = (
+  docId: string,
+  data: Record<string, any>,
+  fallbackUserId = ''
+): AttendanceRecord => {
+  const punchTime = String(data.punchTime || data.punchIso || '');
+  const punchDate = String(data.punchDate || (punchTime ? punchTime.slice(0, 10) : ''));
+  return {
+    id: docId,
+    userId: String(data.userId || data.rawUserId || fallbackUserId),
+    employeeName: data.employeeName || '',
+    department: data.department || 'General',
+    punchTime,
+    punchDate,
+    punchState: data.punchState,
+    punchStateName: data.punchStateName || 'Check-In',
+    verifyName: data.verifyName || 'Biometric',
+  };
+};
 
 export const mapAuthErrorToMessage = (errorCode: string, fallbackMessage?: string): string => {
   switch (errorCode) {
@@ -119,7 +168,7 @@ export const authService = {
    * Verify an organization code in Cloud Firestore
    */
   verifyOrganization: async (orgId: string): Promise<OrganizationInfo | null> => {
-    const cleanId = (orgId || '').trim();
+    const cleanId = (orgId || '').trim().toUpperCase();
     if (!cleanId) return null;
 
     if (!isFirebaseConfigured || !db) {
@@ -169,7 +218,7 @@ export const authService = {
     userId: string;
   } | null> => {
     const cleanId = String(fingerprintId || '').trim();
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
     if (!cleanId || !isFirebaseConfigured || !db) return null;
 
     try {
@@ -191,86 +240,47 @@ export const authService = {
   },
 
   /**
-   * Fetch recent biometric attendance punches for user from Cloud Firestore
-   */
-  /**
    * Fetch Recent Raw Biometric Punches with Accurate First/Last Punch Classification
    */
   fetchRecentPunches: async (
     orgId: string,
-    userId: string
+    userId: string,
+    options?: { throwOnError?: boolean }
   ): Promise<AttendanceRecord[]> => {
     if (!isFirebaseConfigured || !db) return [];
 
     try {
       const cleanUserId = String(userId || '').trim();
-      const cleanOrg = String(orgId || DEFAULT_ORG_ID).trim();
+      const cleanOrg = normalizeOrgId(orgId);
+      const isAdminOrManager = isAdminOrManagerIdentifier(cleanUserId);
+      const attCol = collection(db, 'organizations', cleanOrg, 'attendance');
 
-      const isAdminOrManager =
-        !cleanUserId ||
-        cleanUserId === 'admin' ||
-        cleanUserId === 'manager' ||
-        cleanUserId.startsWith('admin') ||
-        cleanUserId.startsWith('manager') ||
-        cleanUserId.startsWith('usr_');
-
-      let rawPunches: AttendanceRecord[] = [];
+      const rawPunches: AttendanceRecord[] = [];
 
       if (!isAdminOrManager) {
-        let q = query(
-          collection(db, 'organizations', cleanOrg, 'attendance'),
-          where('userId', '==', cleanUserId),
-          limit(100)
+        let snap = await getDocs(
+          query(attCol, where('userId', '==', cleanUserId), limit(1000))
         );
-        let snap = await getDocs(q);
 
         if (snap.empty) {
-          q = query(
-            collection(db, 'organizations', cleanOrg, 'attendance'),
-            where('rawUserId', '==', cleanUserId),
-            limit(100)
+          snap = await getDocs(
+            query(attCol, where('rawUserId', '==', cleanUserId), limit(1000))
           );
-          snap = await getDocs(q);
         }
 
         snap.forEach((d) => {
-          const data = d.data();
-          const punchTime = String(data.punchTime || '');
-          const punchDate = String(data.punchDate || (punchTime ? punchTime.slice(0, 10) : ''));
-          rawPunches.push({
-            id: d.id,
-            userId: String(data.userId || data.rawUserId || cleanUserId),
-            employeeName: data.employeeName || '',
-            department: data.department || 'General',
-            punchTime,
-            punchDate,
-            punchState: data.punchState,
-            punchStateName: data.punchStateName || 'Check-In',
-            verifyName: data.verifyName || 'Biometric',
-          });
+          rawPunches.push(mapAttendanceDocToRecord(d.id, d.data(), cleanUserId));
         });
       } else {
-        const q = query(
-          collection(db, 'organizations', cleanOrg, 'attendance'),
-          limit(150)
-        );
-        const snap = await getDocs(q);
+        let snap;
+        try {
+          snap = await getDocs(query(attCol, orderBy('punchTime', 'desc'), limit(200)));
+        } catch {
+          snap = await getDocs(query(attCol, limit(500)));
+        }
 
         snap.forEach((d) => {
-          const data = d.data();
-          const punchTime = String(data.punchTime || '');
-          const punchDate = String(data.punchDate || (punchTime ? punchTime.slice(0, 10) : ''));
-          rawPunches.push({
-            id: d.id,
-            userId: String(data.userId || data.rawUserId || ''),
-            employeeName: data.employeeName || '',
-            department: data.department || 'General',
-            punchTime,
-            punchDate,
-            punchState: data.punchState,
-            punchStateName: data.punchStateName || 'Check-In',
-            verifyName: data.verifyName || 'Biometric',
-          });
+          rawPunches.push(mapAttendanceDocToRecord(d.id, d.data(), ''));
         });
       }
 
@@ -301,36 +311,54 @@ export const authService = {
         }
       });
 
-      // Sort by punchTime descending for display
-      return rawPunches.sort(
-        (a, b) => (b.punchTime || '').localeCompare(a.punchTime || '')
-      );
+      // Sort by punchTime descending so newest biometric punches appear first
+      return rawPunches.sort((a, b) => (b.punchTime || '').localeCompare(a.punchTime || ''));
     } catch (err) {
       console.warn('[Firestore] fetchRecentPunches error:', err);
+      if (options?.throwOnError) {
+        throw err;
+      }
       return [];
     }
   },
 
   /**
-   * Fetch Daily Biometric Attendance Summary
-   * Calculates Check-In (First Punch), Check-Out (Last Punch), worked duration, and daily status.
+   * Fetch organization's active working shift config from organizations/{orgId}/working_shifts
+   * so mobile attendance rules match Attendance_System/attendance_system/src/shiftEngine.js.
    */
-  fetchDailyAttendanceSummary: async (
-    orgId: string,
-    userId: string
-  ): Promise<DailyAttendanceSummary[]> => {
+  fetchOrgShiftConfig: async (orgId: string): Promise<WorkingShiftConfig> => {
+    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim().toUpperCase();
+    if (orgShiftCache[cleanOrg]) return orgShiftCache[cleanOrg];
+    if (!isFirebaseConfigured || !db) return { ...DEFAULT_SHIFT_CONFIG };
+
     try {
-      const punches = await authService.fetchRecentPunches(orgId, userId);
+      const snap = await getDocs(collection(db, 'organizations', cleanOrg, 'working_shifts'));
+      if (!snap.empty) {
+        const docs = snap.docs.map((d) => d.data());
+        const defaultShift =
+          docs.find((s) => s.isDefault || s.is_default === 1 || s.is_default === true) || docs[0];
+        const normalized = normalizeShiftConfig(defaultShift);
+        orgShiftCache[cleanOrg] = normalized;
+        return normalized;
+      }
+    } catch {
+      // Fallback to default shift rules
+    }
+    return { ...DEFAULT_SHIFT_CONFIG };
+  },
+
+  /**
+   * Synchronously build Daily Biometric Attendance Summary from already-fetched punches
+   */
+  buildDailyAttendanceSummary: (
+    punches: AttendanceRecord[],
+    userId: string,
+    shiftConfig: WorkingShiftConfig = DEFAULT_SHIFT_CONFIG
+  ): DailyAttendanceSummary[] => {
+    try {
       if (!punches || punches.length === 0) return [];
 
-      const cleanUserId = String(userId || '').trim();
-      const isAdminOrManager =
-        !cleanUserId ||
-        cleanUserId === 'admin' ||
-        cleanUserId === 'manager' ||
-        cleanUserId.startsWith('admin') ||
-        cleanUserId.startsWith('manager') ||
-        cleanUserId.startsWith('usr_');
+      const isAdminOrManager = isAdminOrManagerIdentifier(userId);
 
       // Group punches: for single user by date, for admin/manager by date and employee
       const userDateMap: Record<string, AttendanceRecord[]> = {};
@@ -343,62 +371,36 @@ export const authService = {
 
       const dailySummaries: DailyAttendanceSummary[] = [];
 
-      for (const [, dayPunches] of Object.entries(userDateMap)) {
+      // Process chronologically so monthly Grace & Short Leave quotas match attendance_system shiftEngine.js
+      const sortedDayEntries = Object.entries(userDateMap).sort(([kA], [kB]) => {
+        const dateA = kA.split('___')[1] || '';
+        const dateB = kB.split('___')[1] || '';
+        return dateA.localeCompare(dateB);
+      });
+
+      const monthlyCounters: Record<string, MonthlyShiftCounters> = {};
+
+      for (const [, dayPunches] of sortedDayEntries) {
         dayPunches.sort((a, b) => (a.punchTime || '').localeCompare(b.punchTime || ''));
         const firstPunch = dayPunches[0];
         const lastPunch = dayPunches.length > 1 ? dayPunches[dayPunches.length - 1] : null;
 
         const date = firstPunch.punchDate || (firstPunch.punchTime ? firstPunch.punchTime.slice(0, 10) : 'unknown');
         const checkInTime = firstPunch.punchTime ? firstPunch.punchTime.slice(11, 19) : '--:--';
-        const checkInHourMin = checkInTime.slice(0, 5);
+        const checkOutTime = lastPunch && lastPunch.punchTime ? lastPunch.punchTime.slice(11, 19) : '-';
 
-        let checkInLabel = 'On Time';
-        if (checkInHourMin > '09:00') {
-          checkInLabel = 'Late In';
-        } else if (checkInHourMin > '08:35') {
-          checkInLabel = 'Grace Applied';
+        const monthKey = `${firstPunch.userId}___${date.slice(0, 7)}`;
+        if (!monthlyCounters[monthKey]) {
+          monthlyCounters[monthKey] = { graceUsed: 0, shortLeaveUsed: 0 };
         }
 
-        let checkOutTime = '-';
-        let checkOutLabel = 'Pending Check-Out';
-        let workedFormatted = '-';
-        let workedMinutes = 0;
-        let dailyStatus = 'Present';
-
-        if (lastPunch && lastPunch.punchTime) {
-          checkOutTime = lastPunch.punchTime.slice(11, 19);
-
-          // Direct calculation of minutes worked without engine Date quirks
-          const [h1, m1] = checkInTime.split(':').map(Number);
-          const [h2, m2] = checkOutTime.split(':').map(Number);
-          if (!isNaN(h1) && !isNaN(m1) && !isNaN(h2) && !isNaN(m2)) {
-            const startMins = h1 * 60 + m1;
-            const endMins = h2 * 60 + m2;
-            if (endMins > startMins) {
-              workedMinutes = endMins - startMins;
-              const hrs = Math.floor(workedMinutes / 60);
-              const mins = workedMinutes % 60;
-              workedFormatted = `${hrs}h ${mins}m`;
-
-              if (workedMinutes >= 465) {
-                checkOutLabel = 'Full Day';
-                dailyStatus = 'Full Day';
-                if (workedMinutes >= 510) {
-                  const otHrs = ((workedMinutes - 465) / 60).toFixed(1);
-                  dailyStatus = `Full Day (+${otHrs}H OT)`;
-                }
-              } else if (workedMinutes >= 210) {
-                checkOutLabel = 'Half Day';
-                dailyStatus = 'Half Day';
-              } else {
-                checkOutLabel = 'Early Out';
-                dailyStatus = 'Early Out';
-              }
-            }
-          }
-        } else {
-          dailyStatus = 'Single Punch (Check-In Only)';
-        }
+        const evalResult = evaluateDailyAttendance(
+          checkInTime,
+          lastPunch && lastPunch.punchTime ? checkOutTime : null,
+          dayPunches.length,
+          shiftConfig,
+          monthlyCounters[monthKey]
+        );
 
         const dateParts = date.split('-').map(Number);
         let dayName = '';
@@ -415,12 +417,12 @@ export const authService = {
           employeeName: firstPunch.employeeName,
           department: firstPunch.department,
           checkInTime,
-          checkInLabel,
+          checkInLabel: evalResult.checkInLabel,
           checkOutTime,
-          checkOutLabel,
-          workedFormatted,
-          workedMinutes,
-          dailyStatus,
+          checkOutLabel: evalResult.checkOutLabel,
+          workedFormatted: evalResult.workedFormatted,
+          workedMinutes: evalResult.workedMinutes,
+          dailyStatus: evalResult.dailyStatus,
           punchCount: dayPunches.length,
           punches: dayPunches,
         });
@@ -432,6 +434,26 @@ export const authService = {
         if (dComp !== 0) return dComp;
         return (b.checkInTime || '').localeCompare(a.checkInTime || '');
       });
+    } catch (err) {
+      console.warn('[Firestore] buildDailyAttendanceSummary error:', err);
+      return [];
+    }
+  },
+
+  /**
+   * Fetch Daily Biometric Attendance Summary
+   * Calculates Check-In (First Punch), Check-Out (Last Punch), worked duration, and daily status.
+   */
+  fetchDailyAttendanceSummary: async (
+    orgId: string,
+    userId: string
+  ): Promise<DailyAttendanceSummary[]> => {
+    try {
+      const [punches, shiftConfig] = await Promise.all([
+        authService.fetchRecentPunches(orgId, userId),
+        authService.fetchOrgShiftConfig(orgId),
+      ]);
+      return authService.buildDailyAttendanceSummary(punches, userId, shiftConfig);
     } catch (err) {
       console.warn('[Firestore] fetchDailyAttendanceSummary error:', err);
       return [];
@@ -451,7 +473,7 @@ export const authService = {
     orgId: string = DEFAULT_ORG_ID
   ): Promise<UserProfile> => {
     const trimmedId = identifier.trim();
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
 
     if (!isFirebaseConfigured || !db) {
       // Offline / Local Mock Fallback
@@ -487,7 +509,7 @@ export const authService = {
         if (orgDoc.exists() && orgDoc.data().organizationName) {
           orgName = orgDoc.data().organizationName;
         }
-      } catch (e) {
+      } catch {
         // Continue with default
       }
 
@@ -498,7 +520,6 @@ export const authService = {
           const cred = await signInWithEmailAndPassword(auth, trimmedId, password);
           firebaseUid = cred.user.uid;
         } catch (authErr: any) {
-          // If auth failed because account does not exist in Auth, we will check Firestore system_users
           console.log('[Auth] Firebase Auth direct sign-in notice:', authErr.code);
         }
       }
@@ -506,26 +527,33 @@ export const authService = {
       // 2.5 Check organizations/{orgId}/mobile_app_users in Cloud Firestore
       try {
         const mobCol = collection(db, 'organizations', cleanOrg, 'mobile_app_users');
+        const empCol = collection(db, 'organizations', cleanOrg, 'employees');
         let mobDocSnap = null;
 
         if (firebaseUid) {
-          const directDoc = await getDoc(doc(mobCol, firebaseUid));
-          if (directDoc.exists()) mobDocSnap = directDoc;
+          const uidDoc = await getDoc(doc(mobCol, firebaseUid));
+          if (uidDoc.exists()) mobDocSnap = uidDoc;
+        }
+
+        if (!mobDocSnap && trimmedId) {
+          const idDoc = await getDoc(doc(mobCol, trimmedId));
+          if (idDoc.exists()) mobDocSnap = idDoc;
         }
 
         if (!mobDocSnap) {
-          let q = query(mobCol, where('email', '==', trimmedId.toLowerCase()), limit(1));
-          let s = await getDocs(q);
-          if (s.empty) {
-            q = query(mobCol, where('fingerprint_id', '==', trimmedId), limit(1));
-            s = await getDocs(q);
-          }
-          if (s.empty) {
-            q = query(mobCol, where('fingerprintId', '==', trimmedId), limit(1));
-            s = await getDocs(q);
-          }
-          if (!s.empty) {
-            mobDocSnap = s.docs[0];
+          const searchQueries = [
+            query(mobCol, where('email', '==', trimmedId.toLowerCase()), limit(1)),
+            query(mobCol, where('fingerprint_id', '==', trimmedId), limit(1)),
+            query(mobCol, where('fingerprintId', '==', trimmedId), limit(1)),
+            query(mobCol, where('rawUserId', '==', trimmedId), limit(1)),
+            query(mobCol, where('employeeServiceId', '==', trimmedId.toUpperCase()), limit(1)),
+          ];
+          for (const mq of searchQueries) {
+            const s = await getDocs(mq);
+            if (!s.empty) {
+              mobDocSnap = s.docs[0];
+              break;
+            }
           }
         }
 
@@ -533,7 +561,7 @@ export const authService = {
           const mobData = mobDocSnap.data();
           const isEnabled = mobData.isMobileEnabled !== false && mobData.status !== 'disabled';
           if (!isEnabled) {
-            throw new Error(
+            throw new AuthValidationError(
               `Mobile app login is currently disabled for ${mobData.fullName || trimmedId}. Please contact an administrator to activate your mobile access.`
             );
           }
@@ -542,54 +570,102 @@ export const authService = {
           const enteredSecret = password.trim();
           const isValidSecret =
             Boolean(firebaseUid) ||
-            (configuredPin && enteredSecret === configuredPin) ||
-            enteredSecret === 'admin123' ||
-            enteredSecret === '123456';
+            (configuredPin.length >= 4 && enteredSecret === configuredPin);
 
           if (!isValidSecret) {
-            throw new Error('Incorrect PIN or password. Please enter your valid 4-6 digit PIN.');
+            throw new AuthValidationError(
+              'Incorrect PIN or password. Please enter your valid 4-6 digit PIN.'
+            );
           }
 
-          let mobFp = String(mobData.fingerprint_id || mobData.fingerprintId || '').trim();
+          let mobFp = String(
+            mobData.fingerprint_id || mobData.fingerprintId || mobData.rawUserId || ''
+          ).trim();
           let resolvedServiceId = mobData.employeeServiceId || '';
-          let resolvedDept = mobData.department || 'General';
-          let resolvedName = mobData.fullName || 'Staff Member';
+          let resolvedDept = mobData.department || '';
+          let resolvedName = mobData.fullName || '';
+          let resolvedDesignation = mobData.designation || '';
+          let resolvedEmail = mobData.email || '';
 
-          if (!mobFp) {
+          // Enrich sparse mobile_app_users docs (e.g. PIN-only docs keyed by employeeId) from employees/{id}
+          const candidateEmpIds = Array.from(
+            new Set([mobFp, !firebaseUid ? mobDocSnap.id : '', trimmedId].filter(Boolean))
+          );
+
+          let linkedEmpData: Record<string, any> | null = null;
+          let linkedEmpId = '';
+
+          for (const empCand of candidateEmpIds) {
             try {
-              const empCol = collection(db, 'organizations', cleanOrg, 'employees');
-              const eq = query(empCol, where('email', '==', (mobData.email || trimmedId).toLowerCase()), limit(1));
+              const eDoc = await getDoc(doc(empCol, empCand));
+              if (eDoc.exists()) {
+                linkedEmpData = eDoc.data();
+                linkedEmpId = eDoc.id;
+                break;
+              }
+            } catch {
+              // Continue
+            }
+          }
+
+          if (!linkedEmpData && (mobData.email || trimmedId.includes('@'))) {
+            try {
+              const eq = query(
+                empCol,
+                where('email', '==', (mobData.email || trimmedId).toLowerCase()),
+                limit(1)
+              );
               const es = await getDocs(eq);
               if (!es.empty) {
-                const ed = es.docs[0].data();
-                mobFp = String(ed.rawUserId || ed.fingerprintId || es.docs[0].id);
-                resolvedServiceId = ed.employeeServiceId || resolvedServiceId;
-                resolvedDept = ed.department || resolvedDept;
-                resolvedName = ed.name || resolvedName;
+                linkedEmpData = es.docs[0].data();
+                linkedEmpId = es.docs[0].id;
               }
-            } catch (e) {}
+            } catch {
+              // Continue
+            }
           }
+
+          if (linkedEmpData) {
+            mobFp = mobFp || String(linkedEmpData.rawUserId || linkedEmpData.userId || linkedEmpId);
+            resolvedServiceId = resolvedServiceId || linkedEmpData.employeeServiceId || '';
+            resolvedDept = resolvedDept || linkedEmpData.department || 'General';
+            resolvedName = resolvedName || linkedEmpData.name || `Employee ${mobFp}`;
+            resolvedDesignation = resolvedDesignation || linkedEmpData.role || 'Staff Member';
+            resolvedEmail =
+              resolvedEmail ||
+              (linkedEmpData.email && linkedEmpData.email !== '-'
+                ? linkedEmpData.email
+                : `${mobFp}@lunugamwehera.gov.lk`);
+          }
+
+          const finalFp = mobFp || (!firebaseUid ? mobDocSnap.id : '');
+          const roleStr = String(mobData.role || resolvedDesignation || 'employee').toLowerCase();
+          const resolvedRole: UserRole =
+            roleStr.includes('admin') || roleStr.includes('manager') || roleStr.includes('head')
+              ? 'manager'
+              : 'employee';
 
           return {
             uid: mobDocSnap.id,
-            fullName: resolvedName,
-            email: mobData.email || trimmedId,
-            role: (mobData.role as UserRole) || 'employee',
-            department: resolvedDept,
-            designation: mobData.designation || 'Staff Member',
-            fingerprintId: mobFp || undefined,
-            fingerprint_id: mobFp || undefined,
-            rawUserId: mobFp || mobDocSnap.id,
+            fullName: resolvedName || (finalFp ? `Employee #${finalFp}` : 'Staff Member'),
+            email: resolvedEmail || (trimmedId.includes('@') ? trimmedId : `${finalFp || trimmedId}@lunugamwehera.gov.lk`),
+            role: resolvedRole,
+            department: resolvedDept || 'General',
+            designation: resolvedDesignation || 'Staff Member',
+            fingerprintId: finalFp || undefined,
+            fingerprint_id: finalFp || undefined,
+            rawUserId: finalFp || mobDocSnap.id,
             employeeServiceId: resolvedServiceId,
             orgId: cleanOrg,
             orgName: mobData.orgName || orgName,
-            attendanceLinked: Boolean(mobFp),
+            attendanceLinked: Boolean(finalFp),
             isMobileEnabled: true,
             pin: configuredPin || undefined,
             createdAt: mobData.createdAt || new Date().toISOString(),
           };
         }
       } catch (mobErr) {
+        if (mobErr instanceof AuthValidationError) throw mobErr;
         console.warn('[Firestore] mobile_app_users lookup notice:', mobErr);
       }
 
@@ -611,82 +687,83 @@ export const authService = {
           const sysRole = (sysData.role || 'staff').toLowerCase();
           const isManager = sysRole === 'admin' || sysRole === 'manager';
 
-          // Password validation for system users
+          const storedSecret = String(sysData.passwordHash || '').trim();
+          const hasPlainSecret = Boolean(storedSecret && !storedSecret.startsWith('$'));
           const isPasswordValid =
-            password === 'admin123' ||
-            password === 'manager123' ||
-            password === 'staff123' ||
-            password.length >= 6;
+            Boolean(firebaseUid) ||
+            (hasPlainSecret && password === storedSecret);
 
-          if (isPasswordValid) {
-            // Lookup corresponding employee record in organizations/{cleanOrg}/employees
-            let empData: any = null;
-            let empDocId = '';
-            try {
-              const empCol = collection(db, 'organizations', cleanOrg, 'employees');
-              if (sysData.rawUserId || sysData.fingerprintId) {
-                const targetEmpId = String(sysData.rawUserId || sysData.fingerprintId);
-                const eDoc = await getDoc(doc(empCol, targetEmpId));
-                if (eDoc.exists()) {
-                  empData = eDoc.data();
-                  empDocId = eDoc.id;
-                }
-              }
+          if (!isPasswordValid) {
+            throw new AuthValidationError('Incorrect password for system account.');
+          }
 
-              if (!empData && sysData.email) {
-                const eq = query(empCol, where('email', '==', sysData.email.toLowerCase()), limit(1));
-                const es = await getDocs(eq);
-                if (!es.empty) {
-                  empData = es.docs[0].data();
-                  empDocId = es.docs[0].id;
-                }
+          // Lookup corresponding employee record in organizations/{cleanOrg}/employees
+          let empData: any = null;
+          let empDocId = '';
+          try {
+            const empCol = collection(db, 'organizations', cleanOrg, 'employees');
+            if (sysData.rawUserId || sysData.fingerprintId) {
+              const targetEmpId = String(sysData.rawUserId || sysData.fingerprintId);
+              const eDoc = await getDoc(doc(empCol, targetEmpId));
+              if (eDoc.exists()) {
+                empData = eDoc.data();
+                empDocId = eDoc.id;
               }
-
-              if (!empData) {
-                // Try matching by username or displayName
-                const searchTerms = [sysData.username, sysData.displayName]
-                  .filter(Boolean)
-                  .map((s: string) => s.toLowerCase().trim());
-                const allEmpSnap = await getDocs(empCol);
-                for (const d of allEmpSnap.docs) {
-                  const ed = d.data();
-                  const empName = String(ed.name || '').toLowerCase().trim();
-                  const empServiceId = String(ed.employeeServiceId || '').toLowerCase().trim();
-                  if (searchTerms.some((t) => t && (empName === t || empName.includes(t) || t.includes(empName) || empServiceId === t))) {
-                    empData = ed;
-                    empDocId = d.id;
-                    break;
-                  }
-                }
-              }
-            } catch (empLookupErr) {
-              console.warn('[Auth] Employee resolution for system user notice:', empLookupErr);
             }
 
-            const resolvedFp = String(empData?.rawUserId || empData?.fingerprintId || empDocId || sysData.rawUserId || sysData.fingerprintId || '').trim();
+            if (!empData && sysData.email) {
+              const eq = query(empCol, where('email', '==', sysData.email.toLowerCase()), limit(1));
+              const es = await getDocs(eq);
+              if (!es.empty) {
+                empData = es.docs[0].data();
+                empDocId = es.docs[0].id;
+              }
+            }
 
-            return {
-              uid: sysData.uid || sysSnap.docs[0].id,
-              fullName: empData?.name || sysData.displayName || sysData.username || 'System User',
-              email: sysData.email || trimmedId,
-              role: isManager ? 'manager' : 'employee',
-              department: empData?.department || 'Administration',
-              designation: isManager ? 'System Administrator' : (empData?.role || 'Staff Member'),
-              fingerprintId: resolvedFp || undefined,
-              fingerprint_id: resolvedFp || undefined,
-              rawUserId: resolvedFp || undefined,
-              employeeServiceId: empData?.employeeServiceId || '',
-              orgId: cleanOrg,
-              orgName,
-              phone: sysData.phone || '',
-              attendanceLinked: Boolean(resolvedFp),
-              createdAt: sysData.updatedAt
-                ? new Date(sysData.updatedAt.seconds ? sysData.updatedAt.seconds * 1000 : Date.now()).toISOString()
-                : new Date().toISOString(),
-            };
+            if (!empData) {
+              const searchTerms = [sysData.username, sysData.displayName]
+                .filter(Boolean)
+                .map((s: string) => s.toLowerCase().trim());
+              const allEmpSnap = await getDocs(empCol);
+              for (const d of allEmpSnap.docs) {
+                const ed = d.data();
+                const empName = String(ed.name || '').toLowerCase().trim();
+                const empServiceId = String(ed.employeeServiceId || '').toLowerCase().trim();
+                if (searchTerms.some((t) => t && (empName === t || empName.includes(t) || t.includes(empName) || empServiceId === t))) {
+                  empData = ed;
+                  empDocId = d.id;
+                  break;
+                }
+              }
+            }
+          } catch (empLookupErr) {
+            console.warn('[Auth] Employee resolution for system user notice:', empLookupErr);
           }
+
+          const resolvedFp = String(empData?.rawUserId || empData?.fingerprintId || empDocId || sysData.rawUserId || sysData.fingerprintId || '').trim();
+
+          return {
+            uid: sysData.uid || sysSnap.docs[0].id,
+            fullName: empData?.name || sysData.displayName || sysData.username || 'System User',
+            email: sysData.email || trimmedId,
+            role: isManager ? 'manager' : 'employee',
+            department: empData?.department || 'Administration',
+            designation: isManager ? 'System Administrator' : (empData?.role || 'Staff Member'),
+            fingerprintId: resolvedFp || undefined,
+            fingerprint_id: resolvedFp || undefined,
+            rawUserId: resolvedFp || undefined,
+            employeeServiceId: empData?.employeeServiceId || '',
+            orgId: cleanOrg,
+            orgName,
+            phone: sysData.phone || '',
+            attendanceLinked: Boolean(resolvedFp),
+            createdAt: sysData.updatedAt
+              ? new Date(sysData.updatedAt.seconds ? sysData.updatedAt.seconds * 1000 : Date.now()).toISOString()
+              : new Date().toISOString(),
+          };
         }
       } catch (sysErr) {
+        if (sysErr instanceof AuthValidationError) throw sysErr;
         console.warn('[Firestore] system_users check notice:', sysErr);
       }
 
@@ -696,19 +773,20 @@ export const authService = {
         let empDoc = await getDoc(doc(empCol, trimmedId));
 
         if (!empDoc.exists()) {
-          // Search by rawUserId, employeeServiceId, or email
-          const qId = query(empCol, where('rawUserId', '==', trimmedId), limit(1));
-          let s = await getDocs(qId);
-          if (s.empty) {
-            const qService = query(empCol, where('employeeServiceId', '==', trimmedId), limit(1));
-            s = await getDocs(qService);
-          }
-          if (s.empty && trimmedId.includes('@')) {
-            const qMail = query(empCol, where('email', '==', trimmedId), limit(1));
-            s = await getDocs(qMail);
-          }
-          if (!s.empty) {
-            empDoc = s.docs[0] as any;
+          const employeeQueries = [
+            query(empCol, where('rawUserId', '==', trimmedId), limit(1)),
+            query(empCol, where('employeeServiceId', '==', trimmedId), limit(1)),
+            query(empCol, where('employeeServiceId', '==', trimmedId.toUpperCase()), limit(1)),
+            ...(trimmedId.includes('@')
+              ? [query(empCol, where('email', '==', trimmedId.toLowerCase()), limit(1))]
+              : []),
+          ];
+          for (const eq of employeeQueries) {
+            const s = await getDocs(eq);
+            if (!s.empty) {
+              empDoc = s.docs[0] as any;
+              break;
+            }
           }
         }
 
@@ -722,7 +800,9 @@ export const authService = {
             const mRef = doc(db, 'organizations', cleanOrg, 'mobile_app_users', empRawId);
             const mSnap = await getDoc(mRef);
             if (mSnap.exists()) mobUserDoc = mSnap.data();
-          } catch {}
+          } catch {
+            // Continue
+          }
 
           const isEnabled = Boolean(
             (mobUserDoc && mobUserDoc.isMobileEnabled !== false && mobUserDoc.status !== 'disabled') ||
@@ -730,7 +810,7 @@ export const authService = {
           );
 
           if (!isEnabled) {
-            throw new Error(
+            throw new AuthValidationError(
               `Mobile app login is not activated for ${empData.name || trimmedId}. Please contact your administrator to activate your mobile login.`
             );
           }
@@ -739,12 +819,12 @@ export const authService = {
           const enteredSecret = password.trim();
           const isValidSecret =
             Boolean(firebaseUid) ||
-            (configuredPin && enteredSecret === configuredPin) ||
-            enteredSecret === 'admin123' ||
-            enteredSecret === '123456';
+            (configuredPin.length >= 4 && enteredSecret === configuredPin);
 
           if (!isValidSecret) {
-            throw new Error('Incorrect PIN or password. Please enter your valid 4-6 digit PIN.');
+            throw new AuthValidationError(
+              'Incorrect PIN or password. Please enter your valid 4-6 digit PIN.'
+            );
           }
 
           const roleStr = String(mobUserDoc?.role || empData.mobileRole || empData.role || 'Staff').toLowerCase();
@@ -770,6 +850,7 @@ export const authService = {
           };
         }
       } catch (empErr) {
+        if (empErr instanceof AuthValidationError) throw empErr;
         console.warn('[Firestore] employees check notice:', empErr);
       }
 
@@ -779,27 +860,6 @@ export const authService = {
         if (userDoc.exists()) {
           return { ...(userDoc.data() as UserProfile), orgId: cleanOrg, orgName };
         }
-      }
-
-      // If user typed credentials matching standard attendance credentials
-      if (
-        trimmedId === 'admin' ||
-        trimmedId === 'admin@lunugamwehera.gov.lk' ||
-        trimmedId === 'manager' ||
-        trimmedId === 'staff'
-      ) {
-        const isMgr = trimmedId.includes('admin') || trimmedId.includes('manager');
-        return {
-          uid: `usr_${trimmedId}`,
-          fullName: isMgr ? 'System Administrator' : 'Office Staff',
-          email: trimmedId.includes('@') ? trimmedId : `${trimmedId}@lunugamwehera.gov.lk`,
-          role: isMgr ? 'manager' : 'employee',
-          department: 'Administration',
-          designation: isMgr ? 'Administrator' : 'Staff',
-          orgId: cleanOrg,
-          orgName,
-          createdAt: new Date().toISOString(),
-        };
       }
 
       throw new Error(
@@ -821,7 +881,7 @@ export const authService = {
     designation: string = 'Staff Member',
     orgId: string = DEFAULT_ORG_ID
   ): Promise<UserProfile> => {
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
     const cleanFingerprintId = String(fingerprintId || '').trim();
     let orgName = DEFAULT_ORG_NAME;
 
@@ -847,7 +907,7 @@ export const authService = {
         if (orgDoc.exists() && orgDoc.data().organizationName) {
           orgName = orgDoc.data().organizationName;
         }
-      } catch (e) {
+      } catch {
         // Continue
       }
     }
@@ -980,7 +1040,7 @@ export const authService = {
     orgId: string,
     onData: (users: EmployeeMobileAccess[]) => void
   ): Unsubscribe => {
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
     if (!isFirebaseConfigured || !db) {
       onData([]);
       return () => {};
@@ -1124,7 +1184,7 @@ export const authService = {
     role?: UserRole,
     details?: Partial<EmployeeMobileAccess>
   ): Promise<void> => {
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
     if (!isFirebaseConfigured || !db) return;
 
     try {
@@ -1159,8 +1219,6 @@ export const authService = {
         if (details.phone) mobPayload.phone = details.phone;
       }
 
-      await setDoc(mobDocRef, mobPayload, { merge: true });
-
       const empPayload: Record<string, any> = {
         isMobileEnabled: enabled,
         updatedAt: nowIso,
@@ -1176,7 +1234,10 @@ export const authService = {
         if (details.phone) empPayload.phone = details.phone;
       }
 
-      await setDoc(empDocRef, empPayload, { merge: true });
+      await Promise.all([
+        setDoc(mobDocRef, mobPayload, { merge: true }),
+        setDoc(empDocRef, empPayload, { merge: true }),
+      ]);
     } catch (err: any) {
       console.error('[AuthService] setEmployeeMobileAccess error:', err);
       throw new Error(err.message || 'Failed to update employee mobile access');
@@ -1191,7 +1252,7 @@ export const authService = {
     employeeId: string,
     pin: string
   ): Promise<void> => {
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
     if (!isFirebaseConfigured || !db) return;
 
     try {
@@ -1202,28 +1263,52 @@ export const authService = {
       const mobDocRef = doc(db, 'organizations', cleanOrg, 'mobile_app_users', cleanId);
       const empDocRef = doc(db, 'organizations', cleanOrg, 'employees', cleanId);
 
-      await setDoc(
-        mobDocRef,
-        {
-          pin: cleanPin,
-          pinSetAt: nowIso,
-          isMobileEnabled: true,
-          status: 'active',
-          updatedAt: nowIso,
-        },
-        { merge: true }
-      );
+      const mobPayload: Record<string, any> = {
+        uid: cleanId,
+        rawUserId: cleanId,
+        fingerprintId: cleanId,
+        fingerprint_id: cleanId,
+        pin: cleanPin,
+        pinSetAt: nowIso,
+        isMobileEnabled: true,
+        status: 'active',
+        updatedAt: nowIso,
+      };
 
-      await setDoc(
-        empDocRef,
-        {
-          mobilePin: cleanPin,
-          pinSetAt: nowIso,
-          isMobileEnabled: true,
-          updatedAt: nowIso,
-        },
-        { merge: true }
-      );
+      try {
+        const empSnap = await getDoc(empDocRef);
+        if (empSnap.exists()) {
+          const empData = empSnap.data();
+          if (empData.name) mobPayload.fullName = empData.name;
+          if (empData.department) mobPayload.department = empData.department;
+          if (empData.role) mobPayload.designation = empData.role;
+          if (empData.employeeServiceId) mobPayload.employeeServiceId = empData.employeeServiceId;
+          if (empData.email && empData.email !== '-') mobPayload.email = empData.email;
+          if (empData.phone) mobPayload.phone = empData.phone;
+          const roleStr = String(empData.mobileRole || empData.role || '').toLowerCase();
+          if (roleStr.includes('admin') || roleStr.includes('manager') || roleStr.includes('head')) {
+            mobPayload.role = 'manager';
+          } else {
+            mobPayload.role = 'employee';
+          }
+        }
+      } catch {
+        // Proceed with base identity & PIN fields
+      }
+
+      await Promise.all([
+        setDoc(mobDocRef, mobPayload, { merge: true }),
+        setDoc(
+          empDocRef,
+          {
+            mobilePin: cleanPin,
+            pinSetAt: nowIso,
+            isMobileEnabled: true,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        ),
+      ]);
     } catch (err: any) {
       console.error('[AuthService] setEmployeePin error:', err);
       throw new Error(err.message || 'Failed to set employee PIN');
@@ -1238,7 +1323,7 @@ export const authService = {
     employeeId: string,
     updates: Partial<EmployeeMobileAccess>
   ): Promise<void> => {
-    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim();
+    const cleanOrg = normalizeOrgId(orgId);
     if (!isFirebaseConfigured || !db) return;
 
     try {
@@ -1290,8 +1375,10 @@ export const authService = {
         empUpdates.mobilePin = updates.pin.trim();
       }
 
-      await setDoc(mobDocRef, mobUpdates, { merge: true });
-      await setDoc(empDocRef, empUpdates, { merge: true });
+      await Promise.all([
+        setDoc(mobDocRef, mobUpdates, { merge: true }),
+        setDoc(empDocRef, empUpdates, { merge: true }),
+      ]);
     } catch (err: any) {
       console.error('[AuthService] updateEmployeeMobileDetails error:', err);
       throw new Error(err.message || 'Failed to update employee details');

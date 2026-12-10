@@ -9,7 +9,7 @@ interface StatusBadgeProps {
   size?: 'sm' | 'md';
 }
 
-export const StatusBadge: React.FC<StatusBadgeProps> = ({ status, size = 'md' }) => {
+export const StatusBadge: React.FC<StatusBadgeProps> = React.memo(({ status, size = 'md' }) => {
   const { colors, typography, borderRadius } = useTheme();
 
   const config = {
@@ -82,7 +82,9 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({ status, size = 'md' })
       </Text>
     </View>
   );
-};
+});
+
+StatusBadge.displayName = 'StatusBadge';
 
 const styles = StyleSheet.create({
   badge: {

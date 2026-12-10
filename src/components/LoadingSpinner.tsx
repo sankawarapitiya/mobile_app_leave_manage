@@ -5,6 +5,7 @@ import Animated, {
   useAnimatedStyle,
   withRepeat,
   withTiming,
+  cancelAnimation,
   Easing,
 } from 'react-native-reanimated';
 import { useTheme } from '../theme/ThemeContext';
@@ -18,7 +19,7 @@ export interface LoadingSpinnerProps {
   style?: ViewStyle;
 }
 
-export const LoadingSpinner: React.FC<LoadingSpinnerProps> = ({
+export const LoadingSpinner: React.FC<LoadingSpinnerProps> = React.memo(({
   size = 'md',
   color,
   secondaryColor,
@@ -46,34 +47,43 @@ export const LoadingSpinner: React.FC<LoadingSpinnerProps> = ({
   const pulseScale = useSharedValue(1);
 
   useEffect(() => {
-    rotation.value = withRepeat(
-      withTiming(360, {
-        duration: 900,
-        easing: Easing.linear,
-      }),
-      -1,
-      false
+    rotation.set(
+      withRepeat(
+        withTiming(360, {
+          duration: 900,
+          easing: Easing.linear,
+        }),
+        -1,
+        false
+      )
     );
 
-    pulseScale.value = withRepeat(
-      withTiming(1.08, {
-        duration: 900,
-        easing: Easing.inOut(Easing.ease),
-      }),
-      -1,
-      true
+    pulseScale.set(
+      withRepeat(
+        withTiming(1.08, {
+          duration: 900,
+          easing: Easing.inOut(Easing.ease),
+        }),
+        -1,
+        true
+      )
     );
-  }, []);
+
+    return () => {
+      cancelAnimation(rotation);
+      cancelAnimation(pulseScale);
+    };
+  }, [rotation, pulseScale]);
 
   const animatedSpinStyle = useAnimatedStyle(() => {
     return {
-      transform: [{ rotate: `${rotation.value}deg` }],
+      transform: [{ rotate: `${rotation.get()}deg` }],
     };
   });
 
   const animatedPulseStyle = useAnimatedStyle(() => {
     return {
-      transform: [{ scale: pulseScale.value }],
+      transform: [{ scale: pulseScale.get() }],
     };
   });
 
@@ -149,7 +159,9 @@ export const LoadingSpinner: React.FC<LoadingSpinnerProps> = ({
   }
 
   return content;
-};
+});
+
+LoadingSpinner.displayName = 'LoadingSpinner';
 
 const styles = StyleSheet.create({
   wrapper: {

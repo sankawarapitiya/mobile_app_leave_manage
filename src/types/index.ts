@@ -231,3 +231,27 @@ export interface TeamMemberLeaveSummary {
   isHalfDay: boolean;
   status: LeaveRequestStatus;
 }
+
+export interface AppUpdateInfo {
+  version: string;
+  versionCode: number;
+  minVersion?: string;
+  releaseDate?: string;
+  releaseNotes?: string;
+  apkUrl: string; // Google Drive link or download URL
+  directDownloadUrl?: string;
+  webPreviewUrl?: string;
+  forceUpdate?: boolean;
+  folderUrl?: string; // Optional direct Google Drive folder URL for "AttendanceApp_Releases"
+  fileSize?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface UpdateCheckResult {
+  isUpdateAvailable: boolean;
+  currentVersion: string;
+  currentVersionCode: number;
+  updateInfo: AppUpdateInfo | null;
+  error?: string | null;
+}

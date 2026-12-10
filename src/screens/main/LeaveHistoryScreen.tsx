@@ -1,15 +1,16 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
   StyleSheet,
-  ScrollView,
+  FlatList,
   RefreshControl,
   Pressable,
   Alert,
+  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Calendar, Filter, Clock } from 'lucide-react-native';
+import { Clock } from 'lucide-react-native';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import { leaveService } from '../../services/firebase/leaveService';
@@ -29,54 +30,89 @@ const TABS: { key: FilterTab; label: string }[] = [
 export const LeaveHistoryScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
   const { colors, typography, borderRadius } = useTheme();
-  const { user } = useAuthStore();
+  const user = useAuthStore((s) => s.user);
+  const userId = user?.uid;
+  const orgId = user?.orgId;
+  const fpId = user?.rawUserId || user?.fingerprintId;
 
   const [requests, setRequests] = useState<LeaveRequest[]>([]);
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
-    if (!user) return;
+    if (!userId) return;
     const unsub = leaveService.subscribeToUserRequests(
-      user.uid,
+      userId,
       setRequests,
-      user.orgId,
-      user.rawUserId || user.fingerprintId
+      orgId,
+      fpId
     );
     return () => unsub();
-  }, [user]);
+  }, [userId, orgId, fpId]);
+
+  const tabCounts = useMemo(() => {
+    const counts: Record<FilterTab, number> = {
+      all: requests.length,
+      pending: 0,
+      approved: 0,
+      rejected: 0,
+      cancelled: 0,
+    };
+    for (const r of requests) {
+      if (r.status in counts) {
+        counts[r.status] += 1;
+      }
+    }
+    return counts;
+  }, [requests]);
 
   const filteredRequests = useMemo(() => {
     if (activeTab === 'all') return requests;
     return requests.filter((r) => r.status === activeTab);
   }, [requests, activeTab]);
 
-  const handleCancelRequest = (requestId: string) => {
-    triggerHaptic.warning();
-    Alert.alert(
-      'Cancel Leave Request',
-      'Are you sure you want to cancel this pending leave request? Your balance will be restored.',
-      [
-        { text: 'Keep It', style: 'cancel' },
-        {
-          text: 'Cancel Request',
-          style: 'destructive',
-          onPress: async () => {
-            if (user) {
-              await leaveService.cancelLeaveRequest(requestId, user.uid);
-              triggerHaptic.success();
-            }
+  const handleCancelRequest = useCallback(
+    (requestId: string) => {
+      triggerHaptic.warning();
+      Alert.alert(
+        'Cancel Leave Request',
+        'Are you sure you want to cancel this pending leave request? Your balance will be restored.',
+        [
+          { text: 'Keep It', style: 'cancel' },
+          {
+            text: 'Cancel Request',
+            style: 'destructive',
+            onPress: async () => {
+              if (userId) {
+                await leaveService.cancelLeaveRequest(requestId, userId, orgId);
+                triggerHaptic.success();
+              }
+            },
           },
-        },
-      ]
-    );
-  };
+        ]
+      );
+    },
+    [userId, orgId]
+  );
 
-  const onRefresh = async () => {
+  const onRefresh = useCallback(async () => {
     setRefreshing(true);
     await new Promise((r) => setTimeout(r, 500));
     setRefreshing(false);
-  };
+  }, []);
+
+  const renderRequestItem = useCallback(
+    ({ item, index }: { item: LeaveRequest; index: number }) => (
+      <LeaveRequestCard
+        request={item}
+        index={index}
+        onCancel={handleCancelRequest}
+      />
+    ),
+    [handleCancelRequest]
+  );
+
+  const keyExtractor = useCallback((item: LeaveRequest) => item.id, []);
 
   return (
     <View
@@ -110,10 +146,7 @@ export const LeaveHistoryScreen: React.FC = () => {
       >
         {TABS.map((tab) => {
           const isActive = activeTab === tab.key;
-          const count =
-            tab.key === 'all'
-              ? requests.length
-              : requests.filter((r) => r.status === tab.key).length;
+          const count = tabCounts[tab.key];
 
           return (
             <Pressable
@@ -167,7 +200,15 @@ export const LeaveHistoryScreen: React.FC = () => {
       </View>
 
       {/* Requests Feed */}
-      <ScrollView
+      <FlatList
+        data={filteredRequests}
+        keyExtractor={keyExtractor}
+        renderItem={renderRequestItem}
+        showsVerticalScrollIndicator={false}
+        initialNumToRender={10}
+        maxToRenderPerBatch={10}
+        windowSize={7}
+        removeClippedSubviews={Platform.OS === 'android'}
         contentContainerStyle={[styles.feedContent, { paddingBottom: insets.bottom + 100 }]}
         refreshControl={
           <RefreshControl
@@ -176,17 +217,7 @@ export const LeaveHistoryScreen: React.FC = () => {
             tintColor={colors.primary}
           />
         }
-      >
-        {filteredRequests.map((req, idx) => (
-          <LeaveRequestCard
-            key={req.id}
-            request={req}
-            index={idx}
-            onCancel={handleCancelRequest}
-          />
-        ))}
-
-        {filteredRequests.length === 0 && (
+        ListEmptyComponent={
           <View
             style={[
               styles.emptyState,
@@ -205,8 +236,8 @@ export const LeaveHistoryScreen: React.FC = () => {
               Leave applications in this category will appear here.
             </Text>
           </View>
-        )}
-      </ScrollView>
+        }
+      />
     </View>
   );
 };

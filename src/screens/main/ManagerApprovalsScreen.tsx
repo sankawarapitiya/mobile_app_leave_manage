@@ -1,18 +1,26 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
   StyleSheet,
-  ScrollView,
+  FlatList,
   RefreshControl,
   Alert,
   Pressable,
+  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ShieldCheck, CheckCircle2, AlertTriangle, Users } from 'lucide-react-native';
+import { ShieldCheck, CheckCircle2, AlertTriangle, Users, Sparkles } from 'lucide-react-native';
+import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import { leaveService } from '../../services/firebase/leaveService';
+import {
+  loadAiModelFromCloud,
+  predictLeaveDecision,
+  learnFromDecision,
+  AiLeaveModelState,
+} from '../../services/aiLeaveModelService';
 import { LeaveRequest } from '../../types';
 import { LeaveRequestCard } from '../../components/LeaveRequestCard';
 import { ManagerReviewModal } from '../../components/ManagerReviewModal';
@@ -25,13 +33,28 @@ export const ManagerApprovalsScreen: React.FC<{ route?: any; navigation?: any }>
 }) => {
   const insets = useSafeAreaInsets();
   const { colors, typography, borderRadius, elevation } = useTheme();
-  const { user, currentOrgName, mobileAppUsers, loadMobileAppUsers } = useAuthStore();
+  const { user, currentOrgId, currentOrgName, mobileAppUsers, loadMobileAppUsers } =
+    useAuthStore(
+      useShallow((s) => ({
+        user: s.user,
+        currentOrgId: s.currentOrgId,
+        currentOrgName: s.currentOrgName,
+        mobileAppUsers: s.mobileAppUsers,
+        loadMobileAppUsers: s.loadMobileAppUsers,
+      }))
+    );
+
+  const userId = user?.uid;
+  const userFullName = user?.fullName || 'Manager';
+  const targetOrgId = user?.orgId || currentOrgId;
+  const routeInitialTab = route?.params?.initialTab;
 
   const [activeTab, setActiveTab] = useState<'approvals' | 'users'>(
-    route?.params?.initialTab || 'approvals'
+    routeInitialTab || 'approvals'
   );
   const [queue, setQueue] = useState<LeaveRequest[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const [aiModel, setAiModel] = useState<AiLeaveModelState | null>(null);
 
   // Review Modal state
   const [selectedRequest, setSelectedRequest] = useState<LeaveRequest | null>(null);
@@ -39,62 +62,100 @@ export const ManagerApprovalsScreen: React.FC<{ route?: any; navigation?: any }>
   const [modalVisible, setModalVisible] = useState(false);
 
   useEffect(() => {
-    if (route?.params?.initialTab) {
-      setActiveTab(route.params.initialTab);
-    }
-  }, [route?.params?.initialTab]);
+    if (!navigation?.addListener) return;
+    const unsubscribe = navigation.addListener('focus', () => {
+      if (routeInitialTab) {
+        setActiveTab(routeInitialTab);
+      }
+    });
+    return unsubscribe;
+  }, [navigation, routeInitialTab]);
 
   useEffect(() => {
     loadMobileAppUsers();
-  }, []);
+    loadAiModelFromCloud(targetOrgId).then(setAiModel).catch(() => {});
+  }, [loadMobileAppUsers, targetOrgId]);
 
   useEffect(() => {
-    if (!user) return;
-    const unsub = leaveService.subscribeToManagerQueue(user.uid, setQueue, user.orgId);
+    if (!userId) return;
+    const unsub = leaveService.subscribeToManagerQueue(
+      userId,
+      setQueue,
+      targetOrgId
+    );
     return () => unsub();
-  }, [user]);
+  }, [userId, targetOrgId]);
 
-  const onRefresh = async () => {
+  const onRefresh = useCallback(async () => {
     setRefreshing(true);
     await Promise.all([
       new Promise((r) => setTimeout(r, 500)),
-      loadMobileAppUsers(),
+      loadMobileAppUsers(true),
     ]);
     setRefreshing(false);
-  };
+  }, [loadMobileAppUsers]);
 
-  const handleTriggerReview = (requestId: string, decision: 'approved' | 'rejected') => {
-    triggerHaptic.medium();
-    const req = queue.find((r) => r.id === requestId);
-    if (!req) return;
-    setSelectedRequest(req);
-    setReviewDecision(decision);
-    setModalVisible(true);
-  };
+  const handleTriggerReview = useCallback(
+    (requestId: string, decision: 'approved' | 'rejected') => {
+      triggerHaptic.medium();
+      const req = queue.find((r) => r.id === requestId);
+      if (!req) return;
+      setSelectedRequest(req);
+      setReviewDecision(decision);
+      setModalVisible(true);
+    },
+    [queue]
+  );
 
-  const handleSubmitReview = async (comment: string) => {
-    if (!user || !selectedRequest || !reviewDecision) return;
+  const handleApproveRequest = useCallback(
+    (id: string) => handleTriggerReview(id, 'approved'),
+    [handleTriggerReview]
+  );
 
-    try {
-      await leaveService.reviewLeaveRequest(
-        selectedRequest.id,
-        user.uid,
-        user.fullName,
-        reviewDecision,
-        comment
-      );
-      triggerHaptic.success();
-      Alert.alert(
-        reviewDecision === 'approved' ? 'Request Approved' : 'Request Rejected',
-        `The leave request for ${selectedRequest.userName} has been ${reviewDecision}. Balances updated.`
-      );
-    } catch (err: any) {
-      triggerHaptic.error();
-      Alert.alert('Review Error', err.message || 'Failed to update request');
-    }
-  };
+  const handleRejectRequest = useCallback(
+    (id: string) => handleTriggerReview(id, 'rejected'),
+    [handleTriggerReview]
+  );
 
-  const conflictCount = queue.filter((r) => r.hasConflict).length;
+  const handleSubmitReview = useCallback(
+    async (comment: string) => {
+      if (!userId || !selectedRequest || !reviewDecision) return;
+
+      try {
+        await leaveService.reviewLeaveRequest(
+          selectedRequest.id,
+          userId,
+          userFullName,
+          reviewDecision,
+          comment,
+          targetOrgId
+        );
+        // Online AI learning: immediately train the local ML model on this decision
+        learnFromDecision(targetOrgId, selectedRequest, reviewDecision)
+          .then((updatedModel) => setAiModel(updatedModel))
+          .catch(() => {});
+        triggerHaptic.success();
+        Alert.alert(
+          reviewDecision === 'approved' ? 'Request Approved' : 'Request Rejected',
+          `The leave request for ${selectedRequest.userName} has been ${reviewDecision}. Balances updated.`
+        );
+      } catch (err: any) {
+        triggerHaptic.error();
+        Alert.alert('Review Error', err.message || 'Failed to update request');
+      }
+    },
+    [userId, userFullName, selectedRequest, reviewDecision, targetOrgId]
+  );
+
+  const activeMobileCount = useMemo(
+    () => mobileAppUsers.filter((u) => u.isMobileEnabled).length,
+    [mobileAppUsers]
+  );
+
+  const conflictCount = useMemo(
+    () => queue.filter((r) => r.hasConflict).length,
+    [queue]
+  );
 
   const renderCommonHeader = (tab: 'approvals' | 'users') => (
     <View style={styles.headerBlock}>
@@ -133,7 +194,7 @@ export const ManagerApprovalsScreen: React.FC<{ route?: any; navigation?: any }>
           >
             {tab === 'approvals'
               ? `${queue.length} Pending`
-              : `${mobileAppUsers.length} Staff (${mobileAppUsers.filter((u) => u.isMobileEnabled).length} Active)`}
+              : `${mobileAppUsers.length} Staff (${activeMobileCount} Active)`}
           </Text>
         </View>
       </View>
@@ -237,7 +298,69 @@ export const ManagerApprovalsScreen: React.FC<{ route?: any; navigation?: any }>
           />
         </View>
       ) : (
-        <ScrollView
+        <FlatList
+          data={queue}
+          keyExtractor={(item) => item.id}
+          renderItem={({ item, index }) => {
+            const pred = predictLeaveDecision(targetOrgId, item, {
+              hasConflict: Boolean(item.hasConflict),
+            });
+            const badgeColor =
+              pred.recommendation === 'APPROVE'
+                ? colors.success
+                : pred.recommendation === 'REJECT'
+                ? colors.danger
+                : colors.warning;
+            const badgeBg =
+              pred.recommendation === 'APPROVE'
+                ? colors.successBg
+                : pred.recommendation === 'REJECT'
+                ? colors.dangerBg
+                : colors.warningBg;
+
+            return (
+              <View>
+                <View
+                  style={[
+                    styles.aiBanner,
+                    {
+                      backgroundColor: badgeBg,
+                      borderColor: badgeColor + '40',
+                      borderRadius: borderRadius.md,
+                    },
+                  ]}
+                >
+                  <Sparkles size={14} color={badgeColor} />
+                  <View style={{ flex: 1, marginLeft: 8 }}>
+                    <Text style={[typography.caption, { color: badgeColor, fontWeight: '800' }]}>
+                      AI Assistant: {pred.recommendation} ({pred.approvalProbability}% • {pred.confidence})
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.caption, { color: colors.textSecondary, fontSize: 11 }]}
+                    >
+                      {pred.reasons[0]}
+                      {aiModel && aiModel.samplesTrained > 0
+                        ? ` • Trained on ${aiModel.samplesTrained} decisions (${aiModel.accuracy}%)`
+                        : ''}
+                    </Text>
+                  </View>
+                </View>
+                <LeaveRequestCard
+                  request={item}
+                  index={index}
+                  isManagerView
+                  onApprove={handleApproveRequest}
+                  onReject={handleRejectRequest}
+                />
+              </View>
+            );
+          }}
+          showsVerticalScrollIndicator={false}
+          initialNumToRender={10}
+          maxToRenderPerBatch={10}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS === 'android'}
           contentContainerStyle={[
             styles.scrollContent,
             {
@@ -253,41 +376,31 @@ export const ManagerApprovalsScreen: React.FC<{ route?: any; navigation?: any }>
               tintColor={colors.primary}
             />
           }
-        >
-          {renderCommonHeader('approvals')}
+          ListHeaderComponent={
+            <>
+              {renderCommonHeader('approvals')}
 
-          {/* Conflict Warning Strip if overlapping leaves exist */}
-          {conflictCount > 0 && (
-            <View
-              style={[
-                styles.conflictStrip,
-                {
-                  backgroundColor: colors.warningBg,
-                  borderColor: colors.warning,
-                  borderRadius: borderRadius.md,
-                },
-              ]}
-            >
-              <AlertTriangle size={18} color={colors.warning} />
-              <Text style={[typography.caption, { color: colors.warning, flex: 1, fontWeight: '600' }]}>
-                {conflictCount} pending request(s) have team scheduling overlaps! Inspect highlighted cards.
-              </Text>
-            </View>
-          )}
-
-          {/* Pending Queue List */}
-          {queue.map((req, idx) => (
-            <LeaveRequestCard
-              key={req.id}
-              request={req}
-              index={idx}
-              isManagerView
-              onApprove={(id) => handleTriggerReview(id, 'approved')}
-              onReject={(id) => handleTriggerReview(id, 'rejected')}
-            />
-          ))}
-
-          {queue.length === 0 && (
+              {/* Conflict Warning Strip if overlapping leaves exist */}
+              {conflictCount > 0 && (
+                <View
+                  style={[
+                    styles.conflictStrip,
+                    {
+                      backgroundColor: colors.warningBg,
+                      borderColor: colors.warning,
+                      borderRadius: borderRadius.md,
+                    },
+                  ]}
+                >
+                  <AlertTriangle size={18} color={colors.warning} />
+                  <Text style={[typography.caption, { color: colors.warning, flex: 1, fontWeight: '600' }]}>
+                    {conflictCount} pending request(s) have team scheduling overlaps! Inspect highlighted cards.
+                  </Text>
+                </View>
+              )}
+            </>
+          }
+          ListEmptyComponent={
             <View
               style={[
                 styles.allClearBox,
@@ -306,8 +419,8 @@ export const ManagerApprovalsScreen: React.FC<{ route?: any; navigation?: any }>
                 There are no pending leave requests awaiting your approval right now.
               </Text>
             </View>
-          )}
-        </ScrollView>
+          }
+        />
       )}
 
       {/* Modal Review */}
@@ -358,6 +471,14 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 1 },
     shadowOpacity: 0.1,
     shadowRadius: 2,
+  },
+  aiBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderWidth: 1,
+    marginBottom: 6,
   },
   conflictStrip: {
     flexDirection: 'row',

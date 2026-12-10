@@ -17,12 +17,7 @@ import {
   Shield,
   User,
   Fingerprint,
-  Mail,
-  Building,
-  Edit2,
   X,
-  Check,
-  CheckCircle2,
   RefreshCw,
   AlertTriangle,
   Key,
@@ -31,14 +26,298 @@ import {
   Sliders,
   CheckCircle,
   XCircle,
-  Phone,
   Sparkles,
 } from 'lucide-react-native';
+import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../theme/ThemeContext';
 import { useAuthStore } from '../store/useAuthStore';
 import { EmployeeMobileAccess, UserRole } from '../types';
 import { CustomButton } from './CustomButton';
 import { triggerHaptic } from '../utils/haptics';
+
+interface EmployeeAccessCardProps {
+  item: EmployeeMobileAccess;
+  isSelf: boolean;
+  isPinRevealed: boolean;
+  onToggleAccess: (emp: EmployeeMobileAccess) => void;
+  onTogglePinReveal: (rawUserId: string) => void;
+  onOpenPinModal: (emp: EmployeeMobileAccess) => void;
+  onOpenManageModal: (emp: EmployeeMobileAccess) => void;
+}
+
+const EmployeeAccessCard = React.memo<EmployeeAccessCardProps>(
+  ({
+    item,
+    isSelf,
+    isPinRevealed,
+    onToggleAccess,
+    onTogglePinReveal,
+    onOpenPinModal,
+    onOpenManageModal,
+  }) => {
+    const { colors, typography, borderRadius, elevation, isDark } = useTheme();
+    const isManager =
+      item.mobileRole === 'manager' || item.role.toLowerCase().includes('admin');
+
+    return (
+      <View
+        style={[
+          styles.card,
+          {
+            backgroundColor: colors.card,
+            borderColor: item.isMobileEnabled ? colors.border : colors.border + '60',
+            borderRadius: borderRadius.lg,
+            ...elevation.sm,
+            shadowColor: colors.shadowColor,
+          },
+        ]}
+      >
+        {/* Card Header: Avatar, Name, Biometric ID, Service ID */}
+        <View style={styles.cardHeader}>
+          <View
+            style={[
+              styles.avatar,
+              {
+                backgroundColor: item.isMobileEnabled
+                  ? isManager
+                    ? colors.primary
+                    : colors.secondary
+                  : colors.surfaceSubtle,
+                borderColor: item.isMobileEnabled ? colors.primary + '40' : colors.border,
+                borderRadius: borderRadius.full,
+              },
+            ]}
+          >
+            <Text
+              style={{
+                color: item.isMobileEnabled ? '#FFFFFF' : colors.textTertiary,
+                fontWeight: '800',
+                fontSize: 14,
+              }}
+            >
+              {(item.name || 'E').charAt(0).toUpperCase()}
+            </Text>
+          </View>
+
+          <View style={{ flex: 1 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <Text
+                style={[
+                  typography.subtitle1,
+                  { color: colors.textPrimary, fontWeight: '700' },
+                ]}
+                numberOfLines={1}
+              >
+                {item.name}
+              </Text>
+
+              {isSelf && (
+                <View
+                  style={[
+                    styles.selfBadge,
+                    { backgroundColor: colors.primary + '18', borderRadius: borderRadius.xs },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.primary, fontSize: 9, fontWeight: '800' }]}>
+                    YOU
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2, flexWrap: 'wrap' }}>
+              {/* Biometric ID Badge */}
+              <View
+                style={[
+                  styles.idBadge,
+                  { backgroundColor: colors.primaryLight + '15', borderRadius: borderRadius.xs },
+                ]}
+              >
+                <Fingerprint size={10} color={colors.primary} />
+                <Text style={[typography.caption, { color: colors.primary, fontSize: 10, fontWeight: '700' }]}>
+                  ID: #{item.rawUserId}
+                </Text>
+              </View>
+
+              {/* Service ID Badge */}
+              {item.employeeServiceId ? (
+                <View
+                  style={[
+                    styles.idBadge,
+                    { backgroundColor: colors.surfaceSubtle, borderRadius: borderRadius.xs },
+                  ]}
+                >
+                  <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 10, fontWeight: '600' }]}>
+                    {item.employeeServiceId}
+                  </Text>
+                </View>
+              ) : null}
+
+              {/* Role Badge */}
+              <View
+                style={[
+                  styles.idBadge,
+                  {
+                    backgroundColor: isManager ? '#f59e0b18' : colors.surfaceSubtle,
+                    borderRadius: borderRadius.xs,
+                  },
+                ]}
+              >
+                {isManager ? <Shield size={10} color="#d97706" /> : <User size={10} color={colors.textTertiary} />}
+                <Text
+                  style={[
+                    typography.caption,
+                    {
+                      color: isManager ? '#d97706' : colors.textSecondary,
+                      fontSize: 10,
+                      fontWeight: '700',
+                    },
+                  ]}
+                >
+                  {isManager ? 'Supervisor' : 'Staff'}
+                </Text>
+              </View>
+            </View>
+
+            <Text style={[typography.caption, { color: colors.textTertiary, marginTop: 4 }]} numberOfLines={1}>
+              {item.designation || 'Staff'} • {item.department || 'General'}
+            </Text>
+          </View>
+
+          {/* Quick Toggle Switch */}
+          <View style={{ alignItems: 'center', gap: 4 }}>
+            <Switch
+              value={item.isMobileEnabled}
+              onValueChange={() => onToggleAccess(item)}
+              trackColor={{ false: colors.surfaceSubtle, true: colors.primaryLight }}
+              thumbColor={item.isMobileEnabled ? colors.primary : colors.textTertiary}
+              ios_backgroundColor={colors.surfaceSubtle}
+            />
+            <Text
+              style={[
+                typography.caption,
+                {
+                  color: item.isMobileEnabled ? colors.success : colors.textTertiary,
+                  fontSize: 10,
+                  fontWeight: '700',
+                },
+              ]}
+            >
+              {item.isMobileEnabled ? 'ACTIVE' : 'OFF'}
+            </Text>
+          </View>
+        </View>
+
+        {/* Status & PIN Row */}
+        <View
+          style={[
+            styles.infoStrip,
+            {
+              backgroundColor: isDark ? 'rgba(255,255,255,0.03)' : colors.surfaceSubtle,
+              borderColor: colors.border,
+              borderRadius: borderRadius.md,
+            },
+          ]}
+        >
+          {/* Login Access Status Indicator */}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+            {item.isMobileEnabled ? (
+              <>
+                <CheckCircle size={14} color={colors.success} />
+                <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
+                  Login Enabled
+                </Text>
+              </>
+            ) : (
+              <>
+                <XCircle size={14} color={colors.textTertiary} />
+                <Text style={[typography.caption, { color: colors.textTertiary, fontWeight: '600' }]}>
+                  Not Activated
+                </Text>
+              </>
+            )}
+          </View>
+
+          {/* PIN Indicator & Reveal Button */}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            {item.pin ? (
+              <Pressable
+                onPress={() => onTogglePinReveal(item.rawUserId)}
+                style={[
+                  styles.pinDisplayBadge,
+                  { backgroundColor: colors.card, borderColor: colors.border, borderRadius: borderRadius.sm },
+                ]}
+              >
+                <Key size={11} color={colors.primary} />
+                <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '700', fontSize: 11 }]}>
+                  PIN: {isPinRevealed ? item.pin : '••••'}
+                </Text>
+                {isPinRevealed ? (
+                  <EyeOff size={11} color={colors.textTertiary} />
+                ) : (
+                  <Eye size={11} color={colors.textTertiary} />
+                )}
+              </Pressable>
+            ) : (
+              <View
+                style={[
+                  styles.pinDisplayBadge,
+                  { backgroundColor: '#fef3c7', borderColor: '#fde68a', borderRadius: borderRadius.sm },
+                ]}
+              >
+                <AlertTriangle size={11} color="#d97706" />
+                <Text style={[typography.caption, { color: '#b45309', fontWeight: '700', fontSize: 10 }]}>
+                  No PIN
+                </Text>
+              </View>
+            )}
+          </View>
+        </View>
+
+        {/* Action Targets Bar */}
+        <View style={styles.cardActionsRow}>
+          {/* Button 1: Set / Change PIN */}
+          <Pressable
+            onPress={() => onOpenPinModal(item)}
+            style={[
+              styles.actionBtn,
+              {
+                backgroundColor: colors.surfaceSubtle,
+                borderColor: colors.border,
+                borderRadius: borderRadius.md,
+              },
+            ]}
+          >
+            <Key size={13} color={colors.primary} />
+            <Text style={[typography.caption, { color: colors.primary, fontWeight: '700' }]}>
+              {item.pin ? 'Change PIN' : 'Set PIN'}
+            </Text>
+          </Pressable>
+
+          {/* Button 2: Manage Profile & Roles */}
+          <Pressable
+            onPress={() => onOpenManageModal(item)}
+            style={[
+              styles.actionBtn,
+              {
+                backgroundColor: colors.surfaceSubtle,
+                borderColor: colors.border,
+                borderRadius: borderRadius.md,
+              },
+            ]}
+          >
+            <Sliders size={13} color={colors.textSecondary} />
+            <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}>
+              Manage
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  }
+);
+
+EmployeeAccessCard.displayName = 'EmployeeAccessCard';
 
 export interface MobileUsersManagementProps {
   headerPrefix?: React.ReactNode;
@@ -49,7 +328,7 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
   headerPrefix,
   contentContainerStyle,
 }) => {
-  const { colors, typography, borderRadius, elevation, isDark } = useTheme();
+  const { colors, typography, borderRadius, elevation } = useTheme();
   const {
     user: currentUser,
     currentOrgId,
@@ -59,7 +338,18 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
     setEmployeeMobileAccess,
     setEmployeePin,
     updateEmployeeMobileDetails,
-  } = useAuthStore();
+  } = useAuthStore(
+    useShallow((s) => ({
+      user: s.user,
+      currentOrgId: s.currentOrgId,
+      currentOrgName: s.currentOrgName,
+      mobileAppUsers: s.mobileAppUsers,
+      loadMobileAppUsers: s.loadMobileAppUsers,
+      setEmployeeMobileAccess: s.setEmployeeMobileAccess,
+      setEmployeePin: s.setEmployeePin,
+      updateEmployeeMobileDetails: s.updateEmployeeMobileDetails,
+    }))
+  );
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'enabled' | 'disabled' | 'managers'>('all');
@@ -91,58 +381,61 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
 
   useEffect(() => {
     loadMobileAppUsers();
-  }, [currentOrgId]);
+  }, [currentOrgId, loadMobileAppUsers]);
 
-  const handleRefresh = async () => {
+  const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     triggerHaptic.selection();
-    await loadMobileAppUsers();
+    await loadMobileAppUsers(true);
     setRefreshing(false);
-  };
+  }, [loadMobileAppUsers]);
 
-  const togglePinReveal = (id: string) => {
+  const togglePinReveal = useCallback((id: string) => {
     triggerHaptic.selection();
     setRevealedPins((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
+  }, []);
 
   // Quick Toggle Access on Card
-  const handleQuickToggleAccess = async (emp: EmployeeMobileAccess) => {
-    triggerHaptic.medium();
-    const nextState = !emp.isMobileEnabled;
+  const handleQuickToggleAccess = useCallback(
+    async (emp: EmployeeMobileAccess) => {
+      triggerHaptic.medium();
+      const nextState = !emp.isMobileEnabled;
 
-    if (nextState && !emp.pin) {
-      // If turning on and no PIN set yet, open Set PIN modal with preset
-      setTargetEmployee(emp);
-      setPinValue('1234');
-      setShowPinSecret(true);
-      setPinModalVisible(true);
-      return;
-    }
+      if (nextState && !emp.pin) {
+        // If turning on and no PIN set yet, open Set PIN modal with preset
+        setTargetEmployee(emp);
+        setPinValue('1234');
+        setShowPinSecret(true);
+        setPinModalVisible(true);
+        return;
+      }
 
-    try {
-      await setEmployeeMobileAccess(emp.rawUserId, nextState, emp.pin || '1234', emp.mobileRole, {
-        name: emp.name,
-        department: emp.department,
-        designation: emp.designation,
-        employeeServiceId: emp.employeeServiceId,
-        email: emp.email,
-        phone: emp.phone,
-      });
-      triggerHaptic.success();
-    } catch (err: any) {
-      triggerHaptic.error();
-      Alert.alert('Error', err.message || 'Failed to update mobile login access');
-    }
-  };
+      try {
+        await setEmployeeMobileAccess(emp.rawUserId, nextState, emp.pin || '1234', emp.mobileRole, {
+          name: emp.name,
+          department: emp.department,
+          designation: emp.designation,
+          employeeServiceId: emp.employeeServiceId,
+          email: emp.email,
+          phone: emp.phone,
+        });
+        triggerHaptic.success();
+      } catch (err: any) {
+        triggerHaptic.error();
+        Alert.alert('Error', err.message || 'Failed to update mobile login access');
+      }
+    },
+    [setEmployeeMobileAccess]
+  );
 
   // Open PIN Modal
-  const handleOpenPinModal = (emp: EmployeeMobileAccess) => {
+  const handleOpenPinModal = useCallback((emp: EmployeeMobileAccess) => {
     triggerHaptic.selection();
     setTargetEmployee(emp);
     setPinValue(emp.pin || '1234');
     setShowPinSecret(true);
     setPinModalVisible(true);
-  };
+  }, []);
 
   // Save PIN
   const handleSavePin = async () => {
@@ -172,7 +465,7 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
   };
 
   // Open Manage Modal
-  const handleOpenManageModal = (emp: EmployeeMobileAccess) => {
+  const handleOpenManageModal = useCallback((emp: EmployeeMobileAccess) => {
     triggerHaptic.selection();
     setEditingEmployee(emp);
     setEditName(emp.name || '');
@@ -185,7 +478,7 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
     setEditMobileEnabled(Boolean(emp.isMobileEnabled));
     setEditPin(emp.pin || '');
     setManageModalVisible(true);
-  };
+  }, []);
 
   // Save Manage Details
   const handleSaveManage = async () => {
@@ -239,287 +532,61 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
     });
   }, [mobileAppUsers, searchQuery, filterMode]);
 
-  // Statistics
-  const totalCount = mobileAppUsers.length;
-  const enabledCount = useMemo(
-    () => mobileAppUsers.filter((u) => u.isMobileEnabled).length,
-    [mobileAppUsers]
-  );
-  const disabledCount = totalCount - enabledCount;
-  const managerCount = useMemo(
-    () =>
-      mobileAppUsers.filter(
-        (u) => u.mobileRole === 'manager' || u.role.toLowerCase().includes('admin')
-      ).length,
-    [mobileAppUsers]
+  // Statistics (single pass)
+  const { totalCount, enabledCount, disabledCount, managerCount } = useMemo(() => {
+    let enabled = 0;
+    let managers = 0;
+    for (const u of mobileAppUsers) {
+      if (u.isMobileEnabled) enabled += 1;
+      if (u.mobileRole === 'manager' || u.role.toLowerCase().includes('admin')) managers += 1;
+    }
+    const total = mobileAppUsers.length;
+    return {
+      totalCount: total,
+      enabledCount: enabled,
+      disabledCount: total - enabled,
+      managerCount: managers,
+    };
+  }, [mobileAppUsers]);
+
+  const currentUid = currentUser?.uid;
+  const currentRawUserId = currentUser?.rawUserId;
+  const currentFpId = currentUser?.fingerprintId;
+
+  const keyExtractor = useCallback(
+    (item: EmployeeMobileAccess) => String(item.userId || item.rawUserId),
+    []
   );
 
   const renderEmployeeCard = useCallback(
     ({ item }: { item: EmployeeMobileAccess }) => {
-      const isManager = item.mobileRole === 'manager' || item.role.toLowerCase().includes('admin');
       const isSelf =
-        currentUser?.uid === item.userId ||
-        currentUser?.rawUserId === item.rawUserId ||
-        currentUser?.fingerprintId === item.rawUserId;
-      const isPinRevealed = Boolean(revealedPins[item.rawUserId]);
+        currentUid === item.userId ||
+        currentRawUserId === item.rawUserId ||
+        currentFpId === item.rawUserId;
 
       return (
-        <View
-          style={[
-            styles.card,
-            {
-              backgroundColor: colors.card,
-              borderColor: item.isMobileEnabled ? colors.border : colors.border + '60',
-              borderRadius: borderRadius.lg,
-              ...elevation.sm,
-              shadowColor: colors.shadowColor,
-            },
-          ]}
-        >
-          {/* Card Header: Avatar, Name, Biometric ID, Service ID */}
-          <View style={styles.cardHeader}>
-            <View
-              style={[
-                styles.avatar,
-                {
-                  backgroundColor: item.isMobileEnabled
-                    ? isManager
-                      ? colors.primary
-                      : colors.secondary
-                    : colors.surfaceSubtle,
-                  borderColor: item.isMobileEnabled ? colors.primary + '40' : colors.border,
-                  borderRadius: borderRadius.full,
-                },
-              ]}
-            >
-              <Text
-                style={{
-                  color: item.isMobileEnabled ? '#FFFFFF' : colors.textTertiary,
-                  fontWeight: '800',
-                  fontSize: 14,
-                }}
-              >
-                {(item.name || 'E').charAt(0).toUpperCase()}
-              </Text>
-            </View>
-
-            <View style={{ flex: 1 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <Text
-                  style={[
-                    typography.subtitle1,
-                    { color: colors.textPrimary, fontWeight: '700' },
-                  ]}
-                  numberOfLines={1}
-                >
-                  {item.name}
-                </Text>
-
-                {isSelf && (
-                  <View
-                    style={[
-                      styles.selfBadge,
-                      { backgroundColor: colors.primary + '18', borderRadius: borderRadius.xs },
-                    ]}
-                  >
-                    <Text style={[typography.caption, { color: colors.primary, fontSize: 9, fontWeight: '800' }]}>
-                      YOU
-                    </Text>
-                  </View>
-                )}
-              </View>
-
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2, flexWrap: 'wrap' }}>
-                {/* Biometric ID Badge */}
-                <View
-                  style={[
-                    styles.idBadge,
-                    { backgroundColor: colors.primaryLight + '15', borderRadius: borderRadius.xs },
-                  ]}
-                >
-                  <Fingerprint size={10} color={colors.primary} />
-                  <Text style={[typography.caption, { color: colors.primary, fontSize: 10, fontWeight: '700' }]}>
-                    ID: #{item.rawUserId}
-                  </Text>
-                </View>
-
-                {/* Service ID Badge */}
-                {item.employeeServiceId ? (
-                  <View
-                    style={[
-                      styles.idBadge,
-                      { backgroundColor: colors.surfaceSubtle, borderRadius: borderRadius.xs },
-                    ]}
-                  >
-                    <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 10, fontWeight: '600' }]}>
-                      {item.employeeServiceId}
-                    </Text>
-                  </View>
-                ) : null}
-
-                {/* Role Badge */}
-                <View
-                  style={[
-                    styles.idBadge,
-                    {
-                      backgroundColor: isManager ? '#f59e0b18' : colors.surfaceSubtle,
-                      borderRadius: borderRadius.xs,
-                    },
-                  ]}
-                >
-                  {isManager ? <Shield size={10} color="#d97706" /> : <User size={10} color={colors.textTertiary} />}
-                  <Text
-                    style={[
-                      typography.caption,
-                      {
-                        color: isManager ? '#d97706' : colors.textSecondary,
-                        fontSize: 10,
-                        fontWeight: '700',
-                      },
-                    ]}
-                  >
-                    {isManager ? 'Supervisor' : 'Staff'}
-                  </Text>
-                </View>
-              </View>
-
-              <Text style={[typography.caption, { color: colors.textTertiary, marginTop: 4 }]} numberOfLines={1}>
-                {item.designation || 'Staff'} • {item.department || 'General'}
-              </Text>
-            </View>
-
-            {/* Quick Toggle Switch */}
-            <View style={{ alignItems: 'center', gap: 4 }}>
-              <Switch
-                value={item.isMobileEnabled}
-                onValueChange={() => handleQuickToggleAccess(item)}
-                trackColor={{ false: colors.surfaceSubtle, true: colors.primaryLight }}
-                thumbColor={item.isMobileEnabled ? colors.primary : colors.textTertiary}
-                ios_backgroundColor={colors.surfaceSubtle}
-              />
-              <Text
-                style={[
-                  typography.caption,
-                  {
-                    color: item.isMobileEnabled ? colors.success : colors.textTertiary,
-                    fontSize: 10,
-                    fontWeight: '700',
-                  },
-                ]}
-              >
-                {item.isMobileEnabled ? 'ACTIVE' : 'OFF'}
-              </Text>
-            </View>
-          </View>
-
-          {/* Status & PIN Row */}
-          <View
-            style={[
-              styles.infoStrip,
-              {
-                backgroundColor: isDark ? 'rgba(255,255,255,0.03)' : colors.surfaceSubtle,
-                borderColor: colors.border,
-                borderRadius: borderRadius.md,
-              },
-            ]}
-          >
-            {/* Login Access Status Indicator */}
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
-              {item.isMobileEnabled ? (
-                <>
-                  <CheckCircle size={14} color={colors.success} />
-                  <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
-                    Login Enabled
-                  </Text>
-                </>
-              ) : (
-                <>
-                  <XCircle size={14} color={colors.textTertiary} />
-                  <Text style={[typography.caption, { color: colors.textTertiary, fontWeight: '600' }]}>
-                    Not Activated
-                  </Text>
-                </>
-              )}
-            </View>
-
-            {/* PIN Indicator & Reveal Button */}
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              {item.pin ? (
-                <Pressable
-                  onPress={() => togglePinReveal(item.rawUserId)}
-                  style={[
-                    styles.pinDisplayBadge,
-                    { backgroundColor: colors.card, borderColor: colors.border, borderRadius: borderRadius.sm },
-                  ]}
-                >
-                  <Key size={11} color={colors.primary} />
-                  <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '700', fontSize: 11 }]}>
-                    PIN: {isPinRevealed ? item.pin : '••••'}
-                  </Text>
-                  {isPinRevealed ? (
-                    <EyeOff size={11} color={colors.textTertiary} />
-                  ) : (
-                    <Eye size={11} color={colors.textTertiary} />
-                  )}
-                </Pressable>
-              ) : (
-                <View
-                  style={[
-                    styles.pinDisplayBadge,
-                    { backgroundColor: '#fef3c7', borderColor: '#fde68a', borderRadius: borderRadius.sm },
-                  ]}
-                >
-                  <AlertTriangle size={11} color="#d97706" />
-                  <Text style={[typography.caption, { color: '#b45309', fontWeight: '700', fontSize: 10 }]}>
-                    No PIN
-                  </Text>
-                </View>
-              )}
-            </View>
-          </View>
-
-          {/* Action Targets Bar */}
-          <View style={styles.cardActionsRow}>
-            {/* Button 1: Set / Change PIN */}
-            <Pressable
-              onPress={() => handleOpenPinModal(item)}
-              style={[
-                styles.actionBtn,
-                {
-                  backgroundColor: colors.surfaceSubtle,
-                  borderColor: colors.border,
-                  borderRadius: borderRadius.md,
-                },
-              ]}
-            >
-              <Key size={13} color={colors.primary} />
-              <Text style={[typography.caption, { color: colors.primary, fontWeight: '700' }]}>
-                {item.pin ? 'Change PIN' : 'Set PIN'}
-              </Text>
-            </Pressable>
-
-            {/* Button 2: Manage Profile & Roles */}
-            <Pressable
-              onPress={() => handleOpenManageModal(item)}
-              style={[
-                styles.actionBtn,
-                {
-                  backgroundColor: colors.surfaceSubtle,
-                  borderColor: colors.border,
-                  borderRadius: borderRadius.md,
-                },
-              ]}
-            >
-              <Sliders size={13} color={colors.textSecondary} />
-              <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '600' }]}>
-                Manage
-              </Text>
-            </Pressable>
-          </View>
-        </View>
+        <EmployeeAccessCard
+          item={item}
+          isSelf={isSelf}
+          isPinRevealed={Boolean(revealedPins[item.rawUserId])}
+          onToggleAccess={handleQuickToggleAccess}
+          onTogglePinReveal={togglePinReveal}
+          onOpenPinModal={handleOpenPinModal}
+          onOpenManageModal={handleOpenManageModal}
+        />
       );
     },
-    [colors, typography, borderRadius, elevation, isDark, currentUser, revealedPins]
+    [
+      currentUid,
+      currentRawUserId,
+      currentFpId,
+      revealedPins,
+      handleQuickToggleAccess,
+      togglePinReveal,
+      handleOpenPinModal,
+      handleOpenManageModal,
+    ]
   );
 
   return (
@@ -528,7 +595,7 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
       <FlatList
         data={filteredEmployees}
         renderItem={renderEmployeeCard}
-        keyExtractor={(item) => String(item.userId || item.rawUserId)}
+        keyExtractor={keyExtractor}
         contentContainerStyle={[
           styles.listContent,
           contentContainerStyle || { paddingBottom: 80, paddingHorizontal: 20 },

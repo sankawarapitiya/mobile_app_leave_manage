@@ -8,17 +8,29 @@ import {
   DailyAttendanceSummary,
   EmployeeMobileAccess,
 } from '../types';
-import { authService, DEFAULT_ORG_ID, DEFAULT_ORG_NAME } from '../services/firebase/authService';
-import { MOCK_USERS } from '../services/mock/mockData';
+import {
+  authService,
+  DEFAULT_ORG_ID,
+  DEFAULT_ORG_NAME,
+  normalizeOrgId,
+} from '../services/firebase/authService';
+import {
+  getUserBiometricId,
+  isManagerOrAdminUser,
+  resolveEffectiveRole,
+} from '../utils/userUtils';
 
 const AUTH_USER_KEY = '@auth_user_profile';
 const ORG_KEY = '@auth_selected_org';
+let unsubscribeMobileUsers: (() => void) | null = null;
+let subscribedMobileUsersOrgId: string | null = null;
 
 interface AuthState {
   user: UserProfile | null;
   isAuthenticated: boolean;
   isLoading: boolean;
   error: string | null;
+  syncError: string | null;
   activeRole: UserRole;
   currentOrgId: string;
   currentOrgName: string;
@@ -55,7 +67,7 @@ interface AuthState {
   verifyOrg: (orgId: string) => Promise<OrganizationInfo | null>;
   loadAvailableOrganizations: () => Promise<void>;
   loadRecentPunches: () => Promise<void>;
-  loadMobileAppUsers: () => Promise<void>;
+  loadMobileAppUsers: (force?: boolean) => Promise<void>;
   setEmployeeMobileAccess: (
     employeeId: string,
     enabled: boolean,
@@ -78,6 +90,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   isAuthenticated: false,
   isLoading: true,
   error: null,
+  syncError: null,
   activeRole: 'employee',
   currentOrgId: DEFAULT_ORG_ID,
   currentOrgName: DEFAULT_ORG_NAME,
@@ -101,11 +114,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const savedUserStr = await AsyncStorage.getItem(AUTH_USER_KEY);
       if (savedUserStr) {
         const savedUser: UserProfile = JSON.parse(savedUserStr);
-        const isUserAdmin =
-          (savedUser.designation || '').toLowerCase().includes('admin') ||
-          (savedUser.role || '').toLowerCase() === 'manager' ||
-          (savedUser.designation || '').toLowerCase().includes('manager');
-        const resolvedRole: UserRole = isUserAdmin ? 'manager' : savedUser.role;
+        const resolvedRole = resolveEffectiveRole(savedUser);
 
         set({
           user: savedUser,
@@ -140,7 +149,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       const orgs = await authService.fetchAvailableOrganizations();
       set({ availableOrganizations: orgs });
-    } catch (e) {
+    } catch {
       // Ignore
     }
   },
@@ -152,37 +161,48 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   loadRecentPunches: async () => {
     const user = get().user;
     if (!user) return;
-    const orgId = get().currentOrgId || user.orgId || DEFAULT_ORG_ID;
+    const orgId = normalizeOrgId(get().currentOrgId || user.orgId || DEFAULT_ORG_ID);
+    set({ syncError: null });
 
     try {
-      const isRoleAdmin =
-        user.role === 'manager' ||
-        (user.designation || '').toLowerCase().includes('admin') ||
-        (user.designation || '').toLowerCase().includes('manager');
-
       const userId =
-        user.fingerprintId ||
-        user.fingerprint_id ||
-        user.rawUserId ||
-        (isRoleAdmin ? 'admin' : user.uid.replace('emp_', ''));
+        getUserBiometricId(user) ||
+        (isManagerOrAdminUser(user) ? 'admin' : user.uid.replace('emp_', ''));
 
-      const [punches, dailySummaries] = await Promise.all([
-        authService.fetchRecentPunches(orgId, userId),
-        authService.fetchDailyAttendanceSummary(orgId, userId),
+      const [punches, shiftConfig] = await Promise.all([
+        authService.fetchRecentPunches(orgId, userId, { throwOnError: true }),
+        authService.fetchOrgShiftConfig(orgId),
       ]);
-      set({ recentPunches: punches, dailyAttendance: dailySummaries });
-    } catch (err) {
+      const dailySummaries = authService.buildDailyAttendanceSummary(punches, userId, shiftConfig);
+      set({ recentPunches: punches, dailyAttendance: dailySummaries, syncError: null });
+    } catch (err: any) {
       console.warn('[useAuthStore] loadRecentPunches error:', err);
+      set({
+        syncError: err?.message || 'Unable to sync attendance records from Firestore.',
+      });
     }
   },
 
   switchOrganization: async (orgId: string, orgName?: string) => {
+    const cleanOrgId = normalizeOrgId(orgId);
     const name =
       orgName ||
-      get().availableOrganizations.find((o) => o.orgId === orgId)?.organizationName ||
-      orgId;
-    await AsyncStorage.setItem(ORG_KEY, orgId);
-    set({ currentOrgId: orgId, currentOrgName: name });
+      get().availableOrganizations.find((o) => o.orgId === cleanOrgId)?.organizationName ||
+      cleanOrgId;
+    if (unsubscribeMobileUsers) {
+      unsubscribeMobileUsers();
+      unsubscribeMobileUsers = null;
+      subscribedMobileUsersOrgId = null;
+    }
+    await AsyncStorage.setItem(ORG_KEY, cleanOrgId);
+    set({
+      currentOrgId: cleanOrgId,
+      currentOrgName: name,
+      recentPunches: [],
+      dailyAttendance: [],
+      mobileAppUsers: [],
+      syncError: null,
+    });
     get().loadRecentPunches();
   },
 
@@ -191,19 +211,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   login: async (identifier, password, orgId) => {
-    set({ isLoading: true, error: null });
-    const targetOrg = orgId || get().currentOrgId || DEFAULT_ORG_ID;
+    set({ isLoading: true, error: null, syncError: null });
+    const targetOrg = normalizeOrgId(orgId || get().currentOrgId || DEFAULT_ORG_ID);
 
     try {
       const user = await authService.signIn(identifier, password, targetOrg);
       await AsyncStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
       await AsyncStorage.setItem(ORG_KEY, targetOrg);
 
-      const isUserAdmin =
-        (user.designation || '').toLowerCase().includes('admin') ||
-        (user.role || '').toLowerCase() === 'manager' ||
-        (user.designation || '').toLowerCase().includes('manager');
-      const resolvedRole: UserRole = isUserAdmin ? 'manager' : user.role;
+      const resolvedRole = resolveEffectiveRole(user);
 
       set({
         user,
@@ -232,8 +248,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     designation,
     orgId
   ) => {
-    set({ isLoading: true, error: null });
-    const targetOrg = orgId || get().currentOrgId || DEFAULT_ORG_ID;
+    set({ isLoading: true, error: null, syncError: null });
+    const targetOrg = normalizeOrgId(orgId || get().currentOrgId || DEFAULT_ORG_ID);
 
     try {
       const user = await authService.signUp(
@@ -249,11 +265,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       await AsyncStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
       await AsyncStorage.setItem(ORG_KEY, targetOrg);
 
-      const isUserAdmin =
-        (user.designation || '').toLowerCase().includes('admin') ||
-        (user.role || '').toLowerCase() === 'manager' ||
-        (user.designation || '').toLowerCase().includes('manager');
-      const resolvedRole: UserRole = isUserAdmin ? 'manager' : user.role;
+      const resolvedRole = resolveEffectiveRole(user);
 
       set({
         user,
@@ -290,24 +302,29 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       console.warn('[Auth] removeItem error:', err);
     }
 
+    if (unsubscribeMobileUsers) {
+      unsubscribeMobileUsers();
+      unsubscribeMobileUsers = null;
+      subscribedMobileUsersOrgId = null;
+    }
+
     set({
       user: null,
       isAuthenticated: false,
+      activeRole: 'employee',
       recentPunches: [],
       dailyAttendance: [],
+      mobileAppUsers: [],
       isLoading: false,
       error: null,
+      syncError: null,
     });
   },
 
   switchRole: (role) => {
     const current = get().user;
     if (current) {
-      const isUserAdmin =
-        (current.designation || '').toLowerCase().includes('admin') ||
-        (current.role || '').toLowerCase() === 'manager' ||
-        (current.designation || '').toLowerCase().includes('manager');
-      if (isUserAdmin) {
+      if (isManagerOrAdminUser(current)) {
         // Admin user is strictly locked to Manager view
         set({ activeRole: 'manager' });
         return;
@@ -324,14 +341,25 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  loadMobileAppUsers: async () => {
-    const orgId = get().currentOrgId || DEFAULT_ORG_ID;
+  loadMobileAppUsers: async (force = false) => {
+    const orgId = normalizeOrgId(get().currentOrgId || DEFAULT_ORG_ID);
+    if (!force && unsubscribeMobileUsers && subscribedMobileUsersOrgId === orgId) {
+      return;
+    }
+    if (unsubscribeMobileUsers) {
+      unsubscribeMobileUsers();
+      unsubscribeMobileUsers = null;
+      subscribedMobileUsersOrgId = null;
+    }
     try {
-      authService.subscribeToMobileAppUsers(orgId, (users) => {
-        set({ mobileAppUsers: users });
+      subscribedMobileUsersOrgId = orgId;
+      unsubscribeMobileUsers = authService.subscribeToMobileAppUsers(orgId, (users) => {
+        if (normalizeOrgId(get().currentOrgId || DEFAULT_ORG_ID) === orgId) {
+          set({ mobileAppUsers: users });
+        }
       });
     } catch {
-      // Ignore
+      subscribedMobileUsersOrgId = null;
     }
   },
 

@@ -5,6 +5,7 @@ import Animated, {
   useSharedValue,
   useAnimatedProps,
   withTiming,
+  cancelAnimation,
   Easing,
 } from 'react-native-reanimated';
 import { useTheme } from '../theme/ThemeContext';
@@ -24,7 +25,7 @@ interface LeaveBalanceRingCardProps {
   isPaid?: boolean;
 }
 
-export const LeaveBalanceRingCard: React.FC<LeaveBalanceRingCardProps> = ({
+export const LeaveBalanceRingCard: React.FC<LeaveBalanceRingCardProps> = React.memo(({
   title,
   code,
   total,
@@ -37,7 +38,8 @@ export const LeaveBalanceRingCard: React.FC<LeaveBalanceRingCardProps> = ({
 
   const baseRemaining = remaining !== undefined ? remaining : Math.max(0, total - used);
   const available = Math.max(0, baseRemaining - pending);
-  const ratio = total > 0 ? Math.min(1, Math.max(0, available / total)) : (used > 0 ? 1 : 0);
+  const rawRatio = total > 0 ? available / total : (used > 0 ? 1 : 0);
+  const ratio = Number.isFinite(rawRatio) ? Math.min(1, Math.max(0, rawRatio)) : 0;
 
   // SVG circular dimensions
   const size = 76;
@@ -45,17 +47,23 @@ export const LeaveBalanceRingCard: React.FC<LeaveBalanceRingCardProps> = ({
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
 
-  const animatedProgress = useSharedValue(0);
+  // Pre-seed with actual ratio so it renders immediately without relying on async animation mount
+  const animatedProgress = useSharedValue(ratio);
 
   useEffect(() => {
     animatedProgress.value = withTiming(ratio, {
-      duration: 1000,
+      duration: 800,
       easing: Easing.out(Easing.cubic),
     });
-  }, [ratio]);
+    return () => {
+      cancelAnimation(animatedProgress);
+    };
+  }, [ratio, animatedProgress]);
 
   const animatedProps = useAnimatedProps(() => {
-    const strokeDashoffset = circumference * (1 - animatedProgress.value);
+    'worklet';
+    const val = typeof animatedProgress.value === 'number' ? animatedProgress.value : ratio;
+    const strokeDashoffset = circumference * (1 - Math.min(1, Math.max(0, val)));
     return {
       strokeDashoffset,
     };
@@ -95,7 +103,7 @@ export const LeaveBalanceRingCard: React.FC<LeaveBalanceRingCardProps> = ({
                 cx={size / 2}
                 cy={size / 2}
                 r={radius}
-                stroke={accentColor}
+                stroke={accentColor || colors.primary}
                 strokeWidth={strokeWidth}
                 strokeDasharray={`${circumference} ${circumference}`}
                 strokeDashoffset={circumference * (1 - ratio)}
@@ -107,9 +115,10 @@ export const LeaveBalanceRingCard: React.FC<LeaveBalanceRingCardProps> = ({
                 cx={size / 2}
                 cy={size / 2}
                 r={radius}
-                stroke={accentColor}
+                stroke={accentColor || colors.primary}
                 strokeWidth={strokeWidth}
                 strokeDasharray={`${circumference} ${circumference}`}
+                strokeDashoffset={circumference * (1 - ratio)}
                 animatedProps={animatedProps}
                 strokeLinecap="round"
                 fill="transparent"
@@ -191,7 +200,9 @@ export const LeaveBalanceRingCard: React.FC<LeaveBalanceRingCardProps> = ({
       </View>
     </View>
   );
-};
+});
+
+LeaveBalanceRingCard.displayName = 'LeaveBalanceRingCard';
 
 const styles = StyleSheet.create({
   card: {

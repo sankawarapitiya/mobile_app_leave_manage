@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode, useMemo } from 'react';
+import React, { createContext, useContext, useState, useEffect, ReactNode, useMemo, useCallback } from 'react';
 import { useColorScheme, StyleSheet } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { lightTheme, darkTheme, Theme, ThemeColors } from './colors';
@@ -41,41 +41,44 @@ export const ThemeProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     })();
   }, []);
 
-  const setColorSchemeMode = async (mode: ColorSchemeType) => {
+  const setColorSchemeMode = useCallback(async (mode: ColorSchemeType) => {
     setColorSchemeModeState(mode);
     try {
       await AsyncStorage.setItem(THEME_STORAGE_KEY, mode);
     } catch {
       // Ignore
     }
-  };
+  }, []);
 
   const isDark =
     colorSchemeMode === 'dark' ||
     (colorSchemeMode === 'system' && systemScheme === 'dark');
 
-  const toggleTheme = () => {
+  const toggleTheme = useCallback(() => {
     const nextMode = isDark ? 'light' : 'dark';
     setColorSchemeMode(nextMode);
-  };
+  }, [isDark, setColorSchemeMode]);
 
   const currentTheme = isDark ? darkTheme : lightTheme;
 
+  const contextValue = useMemo<ThemeContextType>(
+    () => ({
+      theme: currentTheme,
+      colors: currentTheme,
+      typography,
+      spacing,
+      borderRadius,
+      elevation,
+      isDark,
+      colorSchemeMode,
+      setColorSchemeMode,
+      toggleTheme,
+    }),
+    [currentTheme, isDark, colorSchemeMode, setColorSchemeMode, toggleTheme]
+  );
+
   return (
-    <ThemeContext.Provider
-      value={{
-        theme: currentTheme,
-        colors: currentTheme,
-        typography,
-        spacing,
-        borderRadius,
-        elevation,
-        isDark,
-        colorSchemeMode,
-        setColorSchemeMode,
-        toggleTheme,
-      }}
-    >
+    <ThemeContext.Provider value={contextValue}>
       {children}
     </ThemeContext.Provider>
   );

@@ -49,8 +49,11 @@ const FALLBACK_LEAVE_TYPES: { type: LeaveType; id: string; code: string; label: 
 
 export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
-  const { colors, typography, borderRadius, isDark } = useTheme();
-  const { user } = useAuthStore();
+  const { colors, typography, borderRadius } = useTheme();
+  const user = useAuthStore((s) => s.user);
+  const userId = user?.uid;
+  const orgId = user?.orgId;
+  const fpId = user?.fingerprintId || user?.fingerprint_id || user?.rawUserId;
 
   const [balances, setBalances] = useState<UserLeaveBalances | null>(null);
   const [holidays, setHolidays] = useState<CompanyHoliday[]>([]);
@@ -71,56 +74,59 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
   const [errorMessage, setErrorMessage] = useState('');
 
   useEffect(() => {
-    if (!user) return;
-    const fpId = user.fingerprintId || user.fingerprint_id || user.rawUserId;
+    if (!userId) return;
     const unsubBal = leaveService.subscribeToUserBalances(
-      user.uid,
+      userId,
       setBalances,
-      user.orgId,
+      orgId,
       fpId
     );
-    const unsubHol = leaveService.subscribeToCompanyHolidays(setHolidays, user.orgId);
+    const unsubHol = leaveService.subscribeToCompanyHolidays(setHolidays, orgId);
     return () => {
       unsubBal();
       unsubHol();
     };
-  }, [user]);
+  }, [userId, orgId, fpId]);
 
   // Dynamically resolve leave types from the user's cloud balance
   const availableLeaveTypes = useMemo(() => {
     if (balances?.balances && balances.balances.length > 0) {
-      return balances.balances.map((b) => ({
-        type: b.code || b.leaveTypeName,
-        id: b.leaveTypeId,
-        code: b.code,
-        label: b.leaveTypeName,
-        desc:
-          b.allocatedDays > 0
-            ? `${b.remainingDays} of ${b.allocatedDays + (b.carriedForwardDays || 0)} days remaining`
-            : b.notes || 'Official Leave • Quota-Free',
-        color: b.color || colors.primary,
-        remainingDays: b.remainingDays,
-        allocatedDays: b.allocatedDays,
-        isPaid: b.isPaid,
-        pendingDays: b.pendingDays || 0,
-      }));
+      return balances.balances.map((b) => {
+        const totalQuota = (b.allocatedDays || 0) + (b.carriedForwardDays || 0);
+        const pending = b.pendingDays || 0;
+        const available = Math.max(0, (b.remainingDays || 0) - pending);
+        const codeUpper = String(b.code || '').toUpperCase();
+        const isQuotaExempt = ['DL', 'DUTY', 'DUTY_LEAVE', 'CO', 'COMP', 'COMPENSATORY', 'UL', 'UNPAID', 'NOPAY', 'NO_PAY'].includes(codeUpper);
+        return {
+          type: b.code || b.leaveTypeName,
+          id: b.leaveTypeId,
+          code: b.code,
+          label: b.leaveTypeName,
+          desc:
+            totalQuota > 0 && !isQuotaExempt
+              ? `${available} of ${totalQuota} days available`
+              : b.notes || 'Official Leave • Quota-Free',
+          color: b.color || colors.primary,
+          remainingDays: b.remainingDays,
+          allocatedDays: b.allocatedDays,
+          carriedForwardDays: b.carriedForwardDays || 0,
+          isPaid: b.isPaid,
+          pendingDays: pending,
+          isQuotaExempt,
+        };
+      });
     }
 
     return FALLBACK_LEAVE_TYPES;
   }, [balances, colors.primary]);
 
-  useEffect(() => {
-    if (availableLeaveTypes.length > 0) {
-      const match = availableLeaveTypes.find((t) => t.type === selectedType || t.code === selectedType);
-      if (!match) {
-        setSelectedType(availableLeaveTypes[0].type);
-      }
-    }
-  }, [availableLeaveTypes]);
-
   const selectedTypeItem = useMemo(() => {
     return availableLeaveTypes.find((t) => t.type === selectedType || t.code === selectedType) || availableLeaveTypes[0];
   }, [availableLeaveTypes, selectedType]);
+
+  const currentYear = new Date().getFullYear();
+  const calendarMinDate = `${currentYear}-01-01`;
+  const calendarMaxDate = `${currentYear + 1}-12-31`;
 
   // Holiday date list for working day exclusions
   const holidayDateStrings = useMemo(() => holidays.map((h) => h.date), [holidays]);
@@ -134,18 +140,29 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
   }, [startDate, endDate, isHalfDay, holidayDateStrings]);
 
   // Balance Check
+  const isSelectedQuotaExempt = useMemo(() => {
+    if (!selectedTypeItem) return false;
+    const codeUpper = String(selectedTypeItem.code || selectedType || '').toUpperCase();
+    return (
+      Boolean((selectedTypeItem as any).isQuotaExempt) ||
+      ['DL', 'DUTY', 'DUTY_LEAVE', 'CO', 'COMP', 'COMPENSATORY', 'UL', 'UNPAID', 'NOPAY', 'NO_PAY'].includes(codeUpper)
+    );
+  }, [selectedTypeItem, selectedType]);
+
   const availableBalance = useMemo(() => {
     if (!selectedTypeItem) return 0;
-    if (selectedTypeItem.allocatedDays === 0 && selectedTypeItem.remainingDays === 0) {
+    const totalQuota = (selectedTypeItem.allocatedDays || 0) + ((selectedTypeItem as any).carriedForwardDays || 0);
+    if (isSelectedQuotaExempt || (totalQuota === 0 && selectedTypeItem.remainingDays === 0)) {
       return 999;
     }
     const pending = (selectedTypeItem as any).pendingDays || 0;
     return Math.max(0, selectedTypeItem.remainingDays - pending);
-  }, [selectedTypeItem]);
+  }, [selectedTypeItem, isSelectedQuotaExempt]);
 
   const hasExceededBalance =
     selectedTypeItem &&
-    selectedTypeItem.allocatedDays > 0 &&
+    !isSelectedQuotaExempt &&
+    ((selectedTypeItem.allocatedDays || 0) + ((selectedTypeItem as any).carriedForwardDays || 0)) > 0 &&
     calculatedWorkingDays > availableBalance;
 
   // Calendar Day Press Handler
@@ -342,7 +359,8 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
           </View>
           <View style={styles.typeGrid}>
             {availableLeaveTypes.map((item) => {
-              const isSelected = selectedType === item.type || selectedType === item.code;
+              const activeKey = selectedTypeItem?.type || selectedType;
+              const isSelected = activeKey === item.type || (Boolean(item.code) && activeKey === item.code);
               const itemColor = item.color || colors.primary;
               const lightBg = itemColor + '18';
               return (
@@ -424,7 +442,7 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
             <Text style={[typography.body2, { color: colors.textSecondary }]}>
               Available balance:{' '}
               <Text style={{ fontWeight: '700', color: colors.textPrimary }}>
-                {selectedType === 'unpaid' ? 'Unlimited' : `${availableBalance} days`}
+                {isSelectedQuotaExempt || availableBalance === 999 ? 'Unlimited' : `${availableBalance} days`}
               </Text>
             </Text>
           </View>
@@ -449,8 +467,8 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
               markingType="period"
               markedDates={markedDates}
               onDayPress={handleDayPress}
-              minDate="2026-01-01"
-              maxDate="2026-12-31"
+              minDate={calendarMinDate}
+              maxDate={calendarMaxDate}
               theme={{
                 calendarBackground: 'transparent',
                 textSectionTitleColor: colors.textSecondary,

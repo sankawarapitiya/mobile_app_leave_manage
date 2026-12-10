@@ -8,14 +8,12 @@ import {
   KeyboardAvoidingView,
   Platform,
   ScrollView,
-  ActivityIndicator,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useForm, Controller } from 'react-hook-form';
+import { useForm, Controller, useWatch } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import * as z from 'zod';
 import {
-  Mail,
   Lock,
   Eye,
   EyeOff,
@@ -25,9 +23,6 @@ import {
   ShieldAlert,
   ChevronDown,
   User,
-  Sparkles,
-  ArrowRight,
-  Database,
   Building,
 } from 'lucide-react-native';
 import { useTheme } from '../../theme/ThemeContext';
@@ -47,7 +42,7 @@ type PortalFormData = z.infer<typeof portalSchema>;
 
 export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
-  const { colors, typography, borderRadius, isDark, elevation } = useTheme();
+  const { colors, typography, borderRadius, elevation } = useTheme();
   const {
     login,
     error,
@@ -71,7 +66,6 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
     control,
     handleSubmit,
     setValue,
-    watch,
     formState: { errors },
   } = useForm<PortalFormData>({
     resolver: zodResolver(portalSchema),
@@ -82,11 +76,11 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
     },
   });
 
-  const watchOrgId = watch('orgId');
+  const watchOrgId = useWatch({ control, name: 'orgId' });
 
   useEffect(() => {
     loadAvailableOrganizations();
-  }, []);
+  }, [loadAvailableOrganizations]);
 
   // Verify organization whenever orgId changes
   useEffect(() => {
@@ -114,7 +108,7 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
       isCancelled = true;
       clearTimeout(timer);
     };
-  }, [watchOrgId]);
+  }, [watchOrgId, verifyOrg]);
 
   const onSubmit = async (data: PortalFormData) => {
     setIsSubmitting(true);
