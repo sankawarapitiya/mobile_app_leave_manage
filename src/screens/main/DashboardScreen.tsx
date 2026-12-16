@@ -41,13 +41,17 @@ import { DashboardSkeleton } from '../../components/SkeletonLoader';
 import { AppUpdateBanner } from '../../components/AppUpdateBanner';
 import { AppUpdateModal } from '../../components/AppUpdateModal';
 import { checkForAppUpdate } from '../../services/updateService';
+import { LinearGradient } from 'expo-linear-gradient';
 import { formatDate, formatShortDate } from '../../utils/dateUtils';
 import { palette } from '../../theme/colors';
 import { triggerHaptic } from '../../utils/haptics';
+import { toast } from '../../utils/toast';
+import { useResponsiveLayout } from '../../utils/responsive';
 
 export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
-  const { colors, typography, borderRadius, elevation } = useTheme();
+  const { colors, typography, borderRadius, elevation, isDark } = useTheme();
+  const { isCompact, horizontalPadding, gridGap } = useResponsiveLayout();
   const {
     user,
     currentOrgId,
@@ -178,6 +182,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
             onPress: async () => {
               await leaveService.cancelLeaveRequest(requestId, userId, targetOrg);
               triggerHaptic.success();
+              toast.success('Leave request cancelled', 'Your leave balance has been restored.');
             },
           },
         ]
@@ -260,7 +265,16 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
       <AnimatedHeader />
 
       <ScrollView
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 100 }]}
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            paddingHorizontal: horizontalPadding,
+            paddingTop: 14,
+            paddingBottom: insets.bottom + 104,
+            gap: isCompact ? 16 : 20,
+          },
+        ]}
+        showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -282,87 +296,90 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
               />
             )}
 
-            {/* Organization Partition Cloud Badge */}
-            <View
+            {/* Executive Gradient Organization & Summary Hero Card */}
+            <LinearGradient
+              colors={
+                isDark
+                  ? ['#0F172A', '#1E3A8A', '#2563EB']
+                  : ['#1E3A8A', '#1D4ED8', '#2563EB']
+              }
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
               style={[
-                styles.orgBanner,
+                styles.heroOrgCard,
                 {
-                  backgroundColor: colors.card,
-                  borderColor: colors.border,
-                  borderRadius: borderRadius.lg,
-                  ...elevation.sm,
-                  shadowColor: colors.shadowColor,
+                  borderRadius: borderRadius.xl,
+                  padding: isCompact ? 14 : 18,
                 },
               ]}
             >
-              <View style={styles.orgBannerLeft}>
-                <View
-                  style={[
-                    styles.orgIconWrap,
-                    {
-                      backgroundColor: colors.primaryLight + '22',
-                      borderRadius: borderRadius.md,
-                    },
-                  ]}
-                >
-                  <Building2 size={20} color={colors.primary} />
+              <View style={styles.heroOrgTopRow}>
+                <View style={styles.orgBannerLeft}>
+                  <View style={styles.heroIconGlass}>
+                    <Building2 size={18} color="#FFFFFF" />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      style={[typography.subtitle1, { color: '#FFFFFF', fontWeight: '800' }]}
+                      numberOfLines={1}
+                    >
+                      {currentOrgName || 'DS Office Lunugamwehera'}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.caption, { color: 'rgba(255,255,255,0.78)', fontSize: 11 }]}
+                    >
+                      Partition: {currentOrgId || 'DSOFFICE_LUNUGAMWEHERA'}
+                    </Text>
+                  </View>
                 </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={[typography.subtitle1, { color: colors.textPrimary }]} numberOfLines={1}>
-                    {currentOrgName || 'DS Office Lunugamwehera'}
-                  </Text>
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    Partition: {currentOrgId || 'DSOFFICE_LUNUGAMWEHERA'}
-                  </Text>
-                </View>
-              </View>
-              <View
-                style={[
-                  styles.syncBadge,
-                  {
-                    backgroundColor: !isFirebaseConfigured
-                      ? colors.warningBg
+
+                <View style={styles.heroSyncPill}>
+                  <View
+                    style={[
+                      styles.liveDot,
+                      {
+                        backgroundColor: !isFirebaseConfigured
+                          ? '#FBBF24'
+                          : firebaseInitError || syncError
+                          ? '#F87171'
+                          : '#34D399',
+                      },
+                    ]}
+                  />
+                  <Text style={styles.heroSyncText}>
+                    {!isFirebaseConfigured
+                      ? 'Demo'
                       : firebaseInitError || syncError
-                      ? colors.dangerBg
-                      : colors.successBg,
-                    borderRadius: borderRadius.full,
-                  },
-                ]}
-              >
-                <View
-                  style={[
-                    styles.liveDot,
-                    {
-                      backgroundColor: !isFirebaseConfigured
-                        ? colors.warning
-                        : firebaseInitError || syncError
-                        ? colors.danger
-                        : colors.success,
-                    },
-                  ]}
-                />
-                <Text
-                  style={[
-                    typography.caption,
-                    {
-                      color: !isFirebaseConfigured
-                        ? colors.warning
-                        : firebaseInitError || syncError
-                        ? colors.danger
-                        : colors.success,
-                      fontWeight: '700',
-                      fontSize: 11,
-                    },
-                  ]}
-                >
-                  {!isFirebaseConfigured
-                    ? 'Demo Mode'
-                    : firebaseInitError || syncError
-                    ? 'Sync Error'
-                    : 'Cloud Active'}
-                </Text>
+                      ? 'Sync Issue'
+                      : 'Live'}
+                  </Text>
+                </View>
               </View>
-            </View>
+
+              <View style={styles.heroStatsStrip}>
+                <View style={styles.heroStatItem}>
+                  <Text style={styles.heroStatValue}>
+                    {quotaBalances.length > 0
+                      ? quotaBalances.reduce((acc, b) => acc + Math.max(0, b.remainingDays - (b.pendingDays || 0)), 0)
+                      : (balances?.casual.total ?? 21) - (balances?.casual.used ?? 0)}
+                  </Text>
+                  <Text style={styles.heroStatLabel}>Days Left</Text>
+                </View>
+                <View style={styles.heroStatDivider} />
+                <View style={styles.heroStatItem}>
+                  <Text style={styles.heroStatValue}>{recentPunches.length}</Text>
+                  <Text style={styles.heroStatLabel}>Recent Punches</Text>
+                </View>
+                <View style={styles.heroStatDivider} />
+                <View style={styles.heroStatItem}>
+                  <Text style={styles.heroStatValue}>
+                    {requests.filter((r) => r.status === 'pending' || r.status === 'awaiting_confirmation').length}
+                  </Text>
+                  <Text style={styles.heroStatLabel}>Open Leaves</Text>
+                </View>
+              </View>
+            </LinearGradient>
 
             {/* KPI Leave Balance Cards Section */}
             <View style={styles.sectionHeaderRow}>
@@ -424,9 +441,9 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
 
             {/* Dynamic Leave Balance Grid from Cloud Firestore */}
             {balances?.balances && balances.balances.length > 0 ? (
-              <View style={styles.balanceGrid}>
+              <View style={[styles.balanceGrid, { gap: gridGap }]}>
                 {balanceRows.map(([first, second], rowIdx) => (
-                  <View key={`bal_row_${rowIdx}`} style={styles.gridRow}>
+                  <View key={`bal_row_${rowIdx}`} style={[styles.gridRow, { gap: gridGap }]}>
                     <LeaveBalanceRingCard
                       title={first.leaveTypeName}
                       code={first.code}
@@ -449,7 +466,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                         isPaid={second.isPaid}
                       />
                     ) : (
-                      <View style={{ flex: 1, minWidth: 155 }} />
+                      <View style={{ flex: 1, minWidth: 132 }} />
                     )}
                   </View>
                 ))}
@@ -1198,16 +1215,80 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    padding: 20,
-    gap: 20,
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
   },
-  orgBanner: {
-    padding: 14,
-    borderWidth: 1,
+  heroOrgCard: {
+    gap: 14,
+    shadowColor: '#1D4ED8',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.24,
+    shadowRadius: 16,
+    elevation: 5,
+  },
+  heroOrgTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
+    gap: 8,
+  },
+  heroIconGlass: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  heroSyncPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(15, 23, 42, 0.3)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+  },
+  heroSyncText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  heroStatsStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    backgroundColor: 'rgba(15, 23, 42, 0.24)',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+  },
+  heroStatItem: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  heroStatValue: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '800',
+  },
+  heroStatLabel: {
+    color: 'rgba(255, 255, 255, 0.78)',
+    fontSize: 10.5,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  heroStatDivider: {
+    width: 1,
+    height: 24,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
   },
   orgBannerLeft: {
     flexDirection: 'row',

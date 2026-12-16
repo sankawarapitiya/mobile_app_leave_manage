@@ -18,6 +18,9 @@ import {
   Building2,
   Search,
   X,
+  ShieldCheck,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react-native';
 import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../../theme/ThemeContext';
@@ -26,8 +29,8 @@ import { leaveService } from '../../services/firebase/leaveService';
 import { LeaveRequest } from '../../types';
 import { formatDate, parseISODate, toISODateString } from '../../utils/dateUtils';
 import { triggerHaptic } from '../../utils/haptics';
+import { isManagerOrAdminUser, parseApproverIds } from '../../utils/userUtils';
 import { palette } from '../../theme/colors';
-import { isManagerOrAdminUser } from '../../utils/userUtils';
 
 interface OrgEmployeeItem {
   id: string;
@@ -43,16 +46,24 @@ interface OrgEmployeeItem {
 export const TeamCalendarScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
   const { colors, typography, borderRadius } = useTheme();
-  const { user, activeRole, currentOrgId, currentOrgName } = useAuthStore(
+  const { user, activeRole, currentOrgId, currentOrgName, departments, loadDepartments, rbacPolicy, canAccessModule } = useAuthStore(
     useShallow((s) => ({
       user: s.user,
       activeRole: s.activeRole,
       currentOrgId: s.currentOrgId,
       currentOrgName: s.currentOrgName,
+      departments: s.departments,
+      loadDepartments: s.loadDepartments,
+      rbacPolicy: s.rbacPolicy,
+      canAccessModule: s.canAccessModule,
     }))
   );
 
-  const [activeTab, setActiveTab] = useState<'calendar' | 'directory'>('calendar');
+  void rbacPolicy;
+  const canViewEmployeeDirectory = canAccessModule('employees', 'view');
+
+  const [activeTab, setActiveTab] = useState<'departments' | 'calendar' | 'directory'>('departments');
+  const [expandedDept, setExpandedDept] = useState<string | null>(null);
   const [teamRequests, setTeamRequests] = useState<LeaveRequest[]>([]);
   const [orgEmployees, setOrgEmployees] = useState<OrgEmployeeItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -64,6 +75,7 @@ export const TeamCalendarScreen: React.FC = () => {
   const isManagerView = activeRole === 'manager' || isManagerOrAdminUser(user);
 
   useEffect(() => {
+    loadDepartments();
     // 1. Subscribe to partition team leaves (managers see org-wide schedule)
     const targetDept = isManagerView || userDept.toLowerCase() === 'administration' ? 'ALL' : userDept;
     const unsubLeaves = leaveService.subscribeToTeamLeaves(
@@ -82,7 +94,7 @@ export const TeamCalendarScreen: React.FC = () => {
       unsubLeaves();
       unsubEmployees();
     };
-  }, [userDept, isManagerView, currentOrgId]);
+  }, [userDept, isManagerView, currentOrgId, loadDepartments]);
 
   // Build calendar marks for every day spanned by approved team leaves
   const markedDates = useMemo(() => {
@@ -123,6 +135,77 @@ export const TeamCalendarScreen: React.FC = () => {
       return selectedDate >= r.startDate && selectedDate <= r.endDate;
     });
   }, [teamRequests, selectedDate]);
+
+  // Build enriched departments list combining cloud departments + orgEmployees member rosters
+  const enrichedDepartments = useMemo(() => {
+    const map = new Map<string, {
+      id: string;
+      name: string;
+      code: string;
+      color: string;
+      approver1Id: string;
+      approver1Name: string;
+      approver2Id: string;
+      approver2Name: string;
+      members: OrgEmployeeItem[];
+    }>();
+
+    for (const d of departments || []) {
+      const key = String(d.name || 'General').trim().toLowerCase();
+      map.set(key, {
+        id: String(d.id || key),
+        name: d.name || 'General',
+        code: d.code || '',
+        color: d.color || colors.primary,
+        approver1Id: d.approver1Id || '',
+        approver1Name: d.approver1Name || '',
+        approver2Id: d.approver2Id || '',
+        approver2Name: d.approver2Name || '',
+        members: [],
+      });
+    }
+
+    for (const emp of orgEmployees || []) {
+      const deptName = String(emp.department || 'General').trim() || 'General';
+      const key = deptName.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, {
+          id: `dept_${key}`,
+          name: deptName,
+          code: deptName.slice(0, 5).toUpperCase(),
+          color: colors.primary,
+          approver1Id: '',
+          approver1Name: '',
+          approver2Id: '',
+          approver2Name: '',
+          members: [],
+        });
+      }
+      map.get(key)!.members.push(emp);
+    }
+
+    if (map.size === 0) {
+      map.set('general', {
+        id: 'dept_general',
+        name: 'General',
+        code: 'GEN',
+        color: colors.primary,
+        approver1Id: '',
+        approver1Name: '',
+        approver2Id: '',
+        approver2Name: '',
+        members: [],
+      });
+    }
+
+    const myKey = String(userDept || 'General').trim().toLowerCase();
+    return Array.from(map.values()).sort((a, b) => {
+      const aMine = a.name.toLowerCase() === myKey ? -1 : 0;
+      const bMine = b.name.toLowerCase() === myKey ? -1 : 0;
+      if (aMine !== bMine) return aMine - bMine;
+      return a.name.localeCompare(b.name);
+    });
+  }, [departments, orgEmployees, userDept, colors.primary]);
 
   // Filtered employees for directory
   const filteredEmployees = useMemo(() => {
@@ -221,25 +304,33 @@ export const TeamCalendarScreen: React.FC = () => {
     >
       {/* Screen Title & Organization Subheader */}
       <View style={styles.header}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-          <Text style={[typography.h1, { color: colors.textPrimary }]}>
-            Team Schedule
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+          <Text style={[typography.h2, { color: colors.textPrimary }]}>
+            Departments & Team
           </Text>
           <View
             style={[
               styles.orgBadgePill,
-              { backgroundColor: colors.surfaceSubtle, borderRadius: borderRadius.full },
+              {
+                backgroundColor: colors.surfaceSubtle,
+                borderRadius: borderRadius.full,
+                maxWidth: '100%',
+                flexShrink: 1,
+              },
             ]}
           >
             <Building2 size={12} color={colors.primary} />
-            <Text style={[typography.caption, { color: colors.primary, fontWeight: '700', fontSize: 11 }]}>
+            <Text
+              numberOfLines={1}
+              style={[typography.caption, { color: colors.primary, fontWeight: '700', fontSize: 11, flexShrink: 1 }]}
+            >
               {currentOrgName || 'DS Office'}
             </Text>
           </View>
         </View>
 
         <Text style={[typography.body2, { color: colors.textSecondary, marginTop: 2 }]}>
-          Partition: {currentOrgId} • {orgEmployees.length} active staff
+          {enrichedDepartments.length} departments • {orgEmployees.length} staff members
         </Text>
 
         {/* Segmented Mode Selector */}
@@ -253,6 +344,42 @@ export const TeamCalendarScreen: React.FC = () => {
             },
           ]}
         >
+          <Pressable
+            onPress={() => {
+              triggerHaptic.selection();
+              setActiveTab('departments');
+            }}
+            style={[
+              styles.segmentBtn,
+              activeTab === 'departments' && {
+                backgroundColor: colors.card,
+                borderRadius: borderRadius.sm,
+                shadowColor: colors.shadowColor,
+                shadowOffset: { width: 0, height: 1 },
+                shadowOpacity: 0.1,
+                shadowRadius: 2,
+                elevation: 2,
+              },
+            ]}
+          >
+            <Building2
+              size={14}
+              color={activeTab === 'departments' ? colors.primary : colors.textSecondary}
+            />
+            <Text
+              style={[
+                typography.subtitle2,
+                {
+                  color: activeTab === 'departments' ? colors.primary : colors.textSecondary,
+                  fontWeight: activeTab === 'departments' ? '700' : '500',
+                  fontSize: 12,
+                },
+              ]}
+            >
+              Departments
+            </Text>
+          </Pressable>
+
           <Pressable
             onPress={() => {
               triggerHaptic.selection();
@@ -272,7 +399,7 @@ export const TeamCalendarScreen: React.FC = () => {
             ]}
           >
             <CalendarCheck
-              size={15}
+              size={14}
               color={activeTab === 'calendar' ? colors.primary : colors.textSecondary}
             />
             <Text
@@ -281,54 +408,287 @@ export const TeamCalendarScreen: React.FC = () => {
                 {
                   color: activeTab === 'calendar' ? colors.primary : colors.textSecondary,
                   fontWeight: activeTab === 'calendar' ? '700' : '500',
-                  fontSize: 13,
+                  fontSize: 12,
                 },
               ]}
             >
-              Leave Schedule
+              Schedule
             </Text>
           </Pressable>
 
-          <Pressable
-            onPress={() => {
-              triggerHaptic.selection();
-              setActiveTab('directory');
-            }}
-            style={[
-              styles.segmentBtn,
-              activeTab === 'directory' && {
-                backgroundColor: colors.card,
-                borderRadius: borderRadius.sm,
-                shadowColor: colors.shadowColor,
-                shadowOffset: { width: 0, height: 1 },
-                shadowOpacity: 0.1,
-                shadowRadius: 2,
-                elevation: 2,
-              },
-            ]}
-          >
-            <Users
-              size={15}
-              color={activeTab === 'directory' ? colors.primary : colors.textSecondary}
-            />
-            <Text
+          {canViewEmployeeDirectory && (
+            <Pressable
+              onPress={() => {
+                triggerHaptic.selection();
+                setActiveTab('directory');
+              }}
               style={[
-                typography.subtitle2,
-                {
-                  color: activeTab === 'directory' ? colors.primary : colors.textSecondary,
-                  fontWeight: activeTab === 'directory' ? '700' : '500',
-                  fontSize: 13,
+                styles.segmentBtn,
+                activeTab === 'directory' && {
+                  backgroundColor: colors.card,
+                  borderRadius: borderRadius.sm,
+                  shadowColor: colors.shadowColor,
+                  shadowOffset: { width: 0, height: 1 },
+                  shadowOpacity: 0.1,
+                  shadowRadius: 2,
+                  elevation: 2,
                 },
               ]}
             >
-              Staff Directory ({orgEmployees.length})
-            </Text>
-          </Pressable>
+              <Users
+                size={14}
+                color={activeTab === 'directory' ? colors.primary : colors.textSecondary}
+              />
+              <Text
+                style={[
+                  typography.subtitle2,
+                  {
+                    color: activeTab === 'directory' ? colors.primary : colors.textSecondary,
+                    fontWeight: activeTab === 'directory' ? '700' : '500',
+                    fontSize: 12,
+                  },
+                ]}
+              >
+                Staff ({orgEmployees.length})
+              </Text>
+            </Pressable>
+          )}
         </View>
       </View>
 
       {/* Main Content Area */}
-      {activeTab === 'calendar' ? (
+      {activeTab === 'departments' ? (
+        <ScrollView
+          contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: insets.bottom + 100, gap: 14 }}
+          showsVerticalScrollIndicator={false}
+        >
+          {enrichedDepartments.map((dept) => {
+            const isMyDept = dept.name.toLowerCase() === String(userDept || 'General').toLowerCase();
+            const isExpanded = expandedDept === dept.id || (expandedDept === null && isMyDept);
+
+            return (
+              <View
+                key={dept.id}
+                style={{
+                  backgroundColor: colors.card,
+                  borderColor: isMyDept ? colors.primary : colors.border,
+                  borderWidth: isMyDept ? 1.5 : 1,
+                  borderRadius: borderRadius.lg,
+                  padding: 15,
+                  gap: 12,
+                }}
+              >
+                {/* Department Header */}
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <View style={{ flex: 1 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                      <Text style={[typography.h3, { color: colors.textPrimary }]}>
+                        {dept.name}
+                      </Text>
+                      {dept.code ? (
+                        <View
+                          style={{
+                            backgroundColor: colors.surfaceSubtle,
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: borderRadius.xs,
+                          }}
+                        >
+                          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700', fontSize: 10 }]}>
+                            {dept.code}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {isMyDept && (
+                        <View
+                          style={{
+                            backgroundColor: colors.primaryLight + '20',
+                            paddingHorizontal: 8,
+                            paddingVertical: 2,
+                            borderRadius: borderRadius.full,
+                          }}
+                        >
+                          <Text style={[typography.caption, { color: colors.primary, fontWeight: '800', fontSize: 10 }]}>
+                            MY DEPARTMENT
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+                      {dept.members.length} Department {dept.members.length === 1 ? 'Member' : 'Members'}
+                    </Text>
+                  </View>
+                </View>
+
+                {/* 2-Stage Leave Approval Persons Box */}
+                <View
+                  style={{
+                    backgroundColor: colors.surfaceSubtle,
+                    borderColor: colors.border,
+                    borderWidth: 1,
+                    borderRadius: borderRadius.md,
+                    padding: 10,
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                    <ShieldCheck size={13} color={colors.primary} />
+                    <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '800', fontSize: 10.5 }]}>
+                      2-STAGE LEAVE APPROVAL PERSONS
+                    </Text>
+                  </View>
+
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <View
+                      style={{
+                        flex: 1,
+                        backgroundColor: colors.card,
+                        borderColor: dept.approver1Id ? colors.success + '55' : colors.border,
+                        borderWidth: 1,
+                        borderRadius: borderRadius.sm,
+                        padding: 8,
+                      }}
+                    >
+                      <Text style={[typography.caption, { color: colors.success, fontWeight: '800', fontSize: 10 }]}>
+                        1. STAGE 1 APPROVERS
+                      </Text>
+                      <Text
+                        numberOfLines={3}
+                        style={[
+                          typography.subtitle2,
+                          {
+                            color: dept.approver1Name ? colors.textPrimary : colors.textTertiary,
+                            fontSize: 12,
+                            marginTop: 2,
+                          },
+                        ]}
+                      >
+                        {dept.approver1Name || 'Admin / Manager'}
+                      </Text>
+                      {dept.approver1Id ? (
+                        <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 10 }]}>
+                          ID #{dept.approver1Id.split(',').join(', #')}
+                        </Text>
+                      ) : null}
+                    </View>
+
+                    <View
+                      style={{
+                        flex: 1,
+                        backgroundColor: colors.card,
+                        borderColor: dept.approver2Id ? colors.primary + '55' : colors.border,
+                        borderWidth: 1,
+                        borderRadius: borderRadius.sm,
+                        padding: 8,
+                      }}
+                    >
+                      <Text style={[typography.caption, { color: colors.primary, fontWeight: '800', fontSize: 10 }]}>
+                        2. STAGE 2 CONFIRMERS
+                      </Text>
+                      <Text
+                        numberOfLines={3}
+                        style={[
+                          typography.subtitle2,
+                          {
+                            color: dept.approver2Name ? colors.textPrimary : colors.textTertiary,
+                            fontSize: 12,
+                            marginTop: 2,
+                          },
+                        ]}
+                      >
+                        {dept.approver2Name || 'Single-Stage'}
+                      </Text>
+                      {dept.approver2Id ? (
+                        <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 10 }]}>
+                          ID #{dept.approver2Id.split(',').join(', #')}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </View>
+                </View>
+
+                {/* Collapsible Department Members Roster */}
+                <Pressable
+                  onPress={() => {
+                    triggerHaptic.selection();
+                    setExpandedDept(isExpanded ? '__none__' : dept.id);
+                  }}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    paddingTop: 2,
+                  }}
+                >
+                  <Text style={[typography.subtitle2, { color: colors.primary, fontSize: 12.5, fontWeight: '700' }]}>
+                    {isExpanded ? 'Hide' : 'View'} Department Members ({dept.members.length})
+                  </Text>
+                  {isExpanded ? (
+                    <ChevronUp size={16} color={colors.primary} />
+                  ) : (
+                    <ChevronDown size={16} color={colors.primary} />
+                  )}
+                </Pressable>
+
+                {isExpanded && (
+                  <View style={{ gap: 6 }}>
+                    {dept.members.length === 0 ? (
+                      <Text style={[typography.caption, { color: colors.textTertiary, fontStyle: 'italic' }]}>
+                        No employees assigned to this department yet.
+                      </Text>
+                    ) : (
+                      dept.members.map((m) => {
+                        const mId = String(m.userId || m.id || '');
+                        const isS1 = parseApproverIds((dept as any).approver1Ids || dept.approver1Id).includes(mId);
+                        const isS2 = parseApproverIds((dept as any).approver2Ids || dept.approver2Id).includes(mId);
+                        return (
+                          <View
+                            key={mId + (m.name || '')}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              backgroundColor: colors.surfaceSubtle,
+                              paddingHorizontal: 10,
+                              paddingVertical: 7,
+                              borderRadius: borderRadius.sm,
+                            }}
+                          >
+                            <View style={{ flex: 1 }}>
+                              <Text style={[typography.body2, { color: colors.textPrimary, fontWeight: '600', fontSize: 13 }]}>
+                                {m.name || `Employee #${mId}`}
+                              </Text>
+                              <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 11 }]}>
+                                ID #{mId} {m.role ? `• ${m.role}` : ''}
+                              </Text>
+                            </View>
+                            <View style={{ flexDirection: 'row', gap: 4 }}>
+                              {isS1 && (
+                                <View style={{ backgroundColor: colors.successBg, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
+                                  <Text style={[typography.caption, { color: colors.success, fontWeight: '800', fontSize: 9.5 }]}>
+                                    STAGE 1
+                                  </Text>
+                                </View>
+                              )}
+                              {isS2 && (
+                                <View style={{ backgroundColor: colors.primaryLight + '22', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
+                                  <Text style={[typography.caption, { color: colors.primary, fontWeight: '800', fontSize: 9.5 }]}>
+                                    STAGE 2
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
+                          </View>
+                        );
+                      })
+                    )}
+                  </View>
+                )}
+              </View>
+            );
+          })}
+        </ScrollView>
+      ) : activeTab === 'calendar' ? (
         <ScrollView contentContainerStyle={{ paddingBottom: insets.bottom + 100 }}>
           {/* Calendar Picker */}
           <View

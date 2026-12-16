@@ -8,7 +8,6 @@ import {
   Pressable,
   KeyboardAvoidingView,
   Platform,
-  Alert,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Calendar as CalendarPicker } from 'react-native-calendars';
@@ -38,6 +37,7 @@ import {
   formatDate,
 } from '../../utils/dateUtils';
 import { triggerHaptic } from '../../utils/haptics';
+import { toast } from '../../utils/toast';
 import { palette } from '../../theme/colors';
 
 const FALLBACK_LEAVE_TYPES: { type: LeaveType; id: string; code: string; label: string; desc: string; color: string; remainingDays: number; allocatedDays: number; isPaid: boolean; pendingDays?: number }[] = [
@@ -51,9 +51,15 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
   const insets = useSafeAreaInsets();
   const { colors, typography, borderRadius } = useTheme();
   const user = useAuthStore((s) => s.user);
+  const departments = useAuthStore((s) => s.departments);
   const userId = user?.uid;
   const orgId = user?.orgId;
   const fpId = user?.fingerprintId || user?.fingerprint_id || user?.rawUserId;
+
+  const myDeptInfo = useMemo(() => {
+    const uDept = String(user?.department || 'General').trim().toLowerCase();
+    return (departments || []).find((d) => String(d.name || '').trim().toLowerCase() === uDept);
+  }, [departments, user?.department]);
 
   const [balances, setBalances] = useState<UserLeaveBalances | null>(null);
   const [holidays, setHolidays] = useState<CompanyHoliday[]>([]);
@@ -124,8 +130,10 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
     return availableLeaveTypes.find((t) => t.type === selectedType || t.code === selectedType) || availableLeaveTypes[0];
   }, [availableLeaveTypes, selectedType]);
 
-  const currentYear = new Date().getFullYear();
-  const calendarMinDate = `${currentYear}-01-01`;
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const todayStr = `${currentYear}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const calendarMinDate = todayStr;
   const calendarMaxDate = `${currentYear + 1}-12-31`;
 
   // Holiday date list for working day exclusions
@@ -214,6 +222,11 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
       triggerHaptic.error();
       return;
     }
+    if (startDate < todayStr) {
+      setErrorMessage('Previous/past leave applications can only be submitted through the Attendance System web app.');
+      triggerHaptic.error();
+      return;
+    }
     if (hasExceededBalance) {
       setErrorMessage(
         `Insufficient ${selectedTypeItem?.label || selectedType} balance. You have ${availableBalance} day(s) available, but requested ${calculatedWorkingDays} day(s).`
@@ -253,19 +266,18 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
         reason: reason.trim(),
         attachmentName: attachment?.name || '',
         attachmentUrl: attachment?.uri || '',
+        deptApprover1Id: myDeptInfo?.approver1Id || '',
+        deptApprover1Name: myDeptInfo?.approver1Name || '',
+        deptApprover2Id: myDeptInfo?.approver2Id || '',
+        deptApprover2Name: myDeptInfo?.approver2Name || '',
       });
 
       triggerHaptic.success();
-      Alert.alert(
-        'Leave Request Submitted',
-        `Your request for ${calculatedWorkingDays} day(s) of ${selectedTypeItem?.label || selectedType} has been submitted for manager approval.`,
-        [
-          {
-            text: 'View Requests',
-            onPress: () => navigation.navigate('Leaves'),
-          },
-        ]
+      toast.success(
+        'Leave request submitted',
+        `${calculatedWorkingDays} day(s) of ${selectedTypeItem?.label || selectedType} sent for approval.`
       );
+      navigation.navigate('Leaves');
 
       // Reset Form
       setStartDate(null);
@@ -276,6 +288,7 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
     } catch (err: any) {
       triggerHaptic.error();
       setErrorMessage(err.message || 'Failed to submit leave request');
+      toast.error('Could not submit leave', err.message || 'Failed to submit leave request');
     } finally {
       setIsSubmitting(false);
     }
@@ -307,8 +320,40 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
             Apply for Leave
           </Text>
           <Text style={[typography.body1, { color: colors.textSecondary, marginTop: 2 }]}>
-            Submit time-off requests for manager review
+            Submit time-off requests for 2-stage department review
           </Text>
+        </View>
+
+        {/* Department 2-Stage Approval Chain Banner */}
+        <View
+          style={{
+            backgroundColor: colors.card,
+            borderColor: colors.border,
+            borderWidth: 1,
+            borderRadius: borderRadius.md,
+            padding: 12,
+            marginBottom: 14,
+            gap: 6,
+          }}
+        >
+          <Text style={[typography.caption, { color: colors.primary, fontWeight: '800' }]}>
+            DEPARTMENT APPROVAL WORKFLOW • {user?.department || 'General'}
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              1️⃣ Stage 1:{' '}
+              <Text style={{ color: colors.textPrimary, fontWeight: '700' }}>
+                {myDeptInfo?.approver1Name || 'Department Approver'}
+              </Text>
+            </Text>
+            <Text style={[typography.caption, { color: colors.textTertiary }]}>→</Text>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              2️⃣ Stage 2:{' '}
+              <Text style={{ color: colors.textPrimary, fontWeight: '700' }}>
+                {myDeptInfo?.approver2Name || 'Final Confirmation'}
+              </Text>
+            </Text>
+          </View>
         </View>
 
         {/* Error Notification Banner */}
@@ -729,8 +774,11 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    paddingHorizontal: 20,
+    paddingHorizontal: 18,
     gap: 18,
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
   },
   header: {
     marginBottom: 4,

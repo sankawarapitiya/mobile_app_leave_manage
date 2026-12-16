@@ -12,6 +12,7 @@ import {
 import { LeaveRequest } from '../types';
 import { useTheme } from '../theme/ThemeContext';
 import { StatusBadge } from './StatusBadge';
+import { ApprovalStageStepper } from './ApprovalStageStepper';
 import { formatDateRange } from '../utils/dateUtils';
 import { palette } from '../theme/colors';
 
@@ -19,8 +20,10 @@ interface LeaveRequestCardProps {
   request: LeaveRequest;
   index: number;
   isManagerView?: boolean;
+  canAct?: boolean;
   onCancel?: (requestId: string) => void;
   onApprove?: (requestId: string) => void;
+  onConfirm?: (requestId: string) => void;
   onReject?: (requestId: string) => void;
 }
 
@@ -28,8 +31,10 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
   request,
   index,
   isManagerView = false,
+  canAct = true,
   onCancel,
   onApprove,
+  onConfirm,
   onReject,
 }) => {
   const { colors, typography, borderRadius, elevation, isDark } = useTheme();
@@ -102,6 +107,31 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
 
         <StatusBadge status={request.status} size="sm" />
       </View>
+
+      {/* Leave Type Pill (shown explicitly in manager approval queue cards) */}
+      {isManagerView && (
+        <View style={styles.managerTypeRow}>
+          <View
+            style={[
+              styles.typeBadge,
+              {
+                backgroundColor: typeConfig.lightBg,
+                borderRadius: borderRadius.full,
+              },
+            ]}
+          >
+            <View style={[styles.typeDot, { backgroundColor: typeConfig.color }]} />
+            <Text
+              style={[
+                typography.caption,
+                { color: typeConfig.color, fontWeight: '700' },
+              ]}
+            >
+              {typeConfig.label}
+            </Text>
+          </View>
+        </View>
+      )}
 
       {/* Date Range & Total Days Banner */}
       <View
@@ -186,6 +216,9 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
         </View>
       )}
 
+      {/* 2-Stage Visual Approval Stepper */}
+      <ApprovalStageStepper request={request} />
+
       {/* Manager Review Comments */}
       {request.managerComment ? (
         <View
@@ -201,7 +234,7 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
           <MessageSquare size={13} color={colors.textTertiary} />
           <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
             <Text style={{ fontWeight: '700', color: colors.textPrimary }}>
-              {request.managerName || 'Manager'}:{' '}
+              {request.managerName || request.actionBy || 'Reviewer'}:{' '}
             </Text>
             {request.managerComment}
           </Text>
@@ -209,45 +242,68 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
       ) : null}
 
       {/* Bottom Actions Row */}
-      {request.status === 'pending' && (
+      {(request.status === 'pending' || request.status === 'awaiting_confirmation') && (
         <View style={styles.actionsRow}>
           {isManagerView ? (
-            <View style={styles.managerButtonsRow}>
-              <Pressable
-                onPress={() => onReject && onReject(request.id)}
-                style={[
-                  styles.actionButton,
-                  {
-                    backgroundColor: colors.dangerBg,
-                    borderColor: colors.danger,
-                    borderRadius: borderRadius.md,
-                  },
-                ]}
-              >
-                <X size={14} color={colors.danger} strokeWidth={2.5} />
-                <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
-                  Reject
-                </Text>
-              </Pressable>
+            canAct ? (
+              <View style={styles.managerButtonsRow}>
+                <Pressable
+                  onPress={() => onReject && onReject(request.id)}
+                  style={[
+                    styles.actionButton,
+                    {
+                      backgroundColor: colors.dangerBg,
+                      borderColor: colors.danger,
+                      borderRadius: borderRadius.md,
+                    },
+                  ]}
+                >
+                  <X size={14} color={colors.danger} strokeWidth={2.5} />
+                  <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                    Reject
+                  </Text>
+                </Pressable>
 
-              <Pressable
-                onPress={() => onApprove && onApprove(request.id)}
-                style={[
-                  styles.actionButton,
-                  styles.approveBtn,
-                  {
-                    backgroundColor: colors.success,
-                    borderRadius: borderRadius.md,
-                  },
-                ]}
-              >
-                <Check size={14} color="#FFFFFF" strokeWidth={2.5} />
-                <Text style={[typography.caption, { color: '#FFFFFF', fontWeight: '700' }]}>
-                  Approve
-                </Text>
-              </Pressable>
-            </View>
-          ) : (
+                {request.status === 'awaiting_confirmation' ? (
+                  <Pressable
+                    onPress={() =>
+                      onConfirm ? onConfirm(request.id) : onApprove && onApprove(request.id)
+                    }
+                    style={[
+                      styles.actionButton,
+                      styles.approveBtn,
+                      {
+                        backgroundColor: colors.primary,
+                        borderRadius: borderRadius.md,
+                      },
+                    ]}
+                  >
+                    <Check size={14} color="#FFFFFF" strokeWidth={2.5} />
+                    <Text style={[typography.caption, { color: '#FFFFFF', fontWeight: '700' }]}>
+                      Confirm (Stage 2)
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    onPress={() => onApprove && onApprove(request.id)}
+                    style={[
+                      styles.actionButton,
+                      styles.approveBtn,
+                      {
+                        backgroundColor: colors.success,
+                        borderRadius: borderRadius.md,
+                      },
+                    ]}
+                  >
+                    <Check size={14} color="#FFFFFF" strokeWidth={2.5} />
+                    <Text style={[typography.caption, { color: '#FFFFFF', fontWeight: '700' }]}>
+                      Approve (Stage 1)
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+            ) : null
+          ) : request.status === 'pending' ? (
             <Pressable
               onPress={() => onCancel && onCancel(request.id)}
               style={[
@@ -262,7 +318,7 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
                 Cancel Request
               </Text>
             </Pressable>
-          )}
+          ) : null}
         </View>
       )}
     </Animated.View>
@@ -310,6 +366,11 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     paddingHorizontal: 10,
     gap: 6,
+  },
+  managerTypeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 10,
   },
   typeDot: {
     width: 6,

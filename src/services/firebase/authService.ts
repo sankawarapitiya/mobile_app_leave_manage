@@ -19,6 +19,10 @@ import {
 } from 'firebase/firestore';
 import { auth, db, isFirebaseConfigured } from './config';
 import {
+  assertClientIsLatestVersion,
+  isClientOutdatedForDatabase,
+} from '../updateService';
+import {
   UserProfile,
   UserRole,
   OrganizationInfo,
@@ -248,8 +252,10 @@ export const authService = {
     options?: { throwOnError?: boolean }
   ): Promise<AttendanceRecord[]> => {
     if (!isFirebaseConfigured || !db) return [];
+    if (isClientOutdatedForDatabase()) return [];
 
     try {
+      await assertClientIsLatestVersion(orgId);
       const cleanUserId = String(userId || '').trim();
       const cleanOrg = normalizeOrgId(orgId);
       const isAdminOrManager = isAdminOrManagerIdentifier(cleanUserId);
@@ -502,6 +508,7 @@ export const authService = {
     }
 
     try {
+      await assertClientIsLatestVersion(cleanOrg);
       // 1. Fetch organization metadata
       let orgName = DEFAULT_ORG_NAME;
       try {
@@ -828,7 +835,9 @@ export const authService = {
           }
 
           const roleStr = String(mobUserDoc?.role || empData.mobileRole || empData.role || 'Staff').toLowerCase();
-          const isManager = roleStr.includes('admin') || roleStr.includes('manager') || roleStr.includes('head');
+          const isManager =
+            /\b(admin|administrator|super[\s_-]?admin)\b/i.test(roleStr) ||
+            /\b(manager|head)\b/i.test(roleStr);
 
           return {
             uid: mobUserDoc?.uid || `emp_${empRawId}`,
@@ -882,6 +891,7 @@ export const authService = {
     orgId: string = DEFAULT_ORG_ID
   ): Promise<UserProfile> => {
     const cleanOrg = normalizeOrgId(orgId);
+    await assertClientIsLatestVersion(cleanOrg);
     const cleanFingerprintId = String(fingerprintId || '').trim();
     let orgName = DEFAULT_ORG_NAME;
 
@@ -1078,7 +1088,7 @@ export const authService = {
             userId: empId,
             rawUserId: rawId,
             name: empData.name || (rawId ? `Employee #${rawId}` : 'Unnamed Employee'),
-            department: empData.department || 'General',
+            department: mobData?.department || empData.department || 'General',
             role: empData.role || 'Staff',
             designation: mobData?.designation || empData.role || 'Staff Member',
             employeeServiceId: empData.employeeServiceId || mobData?.employeeServiceId || '',
@@ -1098,6 +1108,7 @@ export const authService = {
 
         // 2. Also check if any standalone mobile_app_users exist that are not yet in employees
         mobMap.forEach((mobData, mobId) => {
+          if (String(mobId).startsWith('_')) return;
           const rawId = String(mobData.rawUserId || mobData.fingerprintId || mobId).trim();
           if (!empMap.has(rawId) && !empMap.has(mobId)) {
             const roleStr = String(mobData.role || mobData.designation || 'Staff').toLowerCase();
@@ -1151,6 +1162,7 @@ export const authService = {
         (snap) => {
           mobMap.clear();
           snap.forEach((d) => {
+            if (d.id.startsWith('_')) return;
             const data = d.data();
             mobMap.set(d.id, { ...data, uid: d.id });
             if (data.rawUserId) mobMap.set(String(data.rawUserId), { ...data, uid: d.id });
@@ -1286,7 +1298,10 @@ export const authService = {
           if (empData.email && empData.email !== '-') mobPayload.email = empData.email;
           if (empData.phone) mobPayload.phone = empData.phone;
           const roleStr = String(empData.mobileRole || empData.role || '').toLowerCase();
-          if (roleStr.includes('admin') || roleStr.includes('manager') || roleStr.includes('head')) {
+          if (
+            /\b(admin|administrator|super[\s_-]?admin)\b/i.test(roleStr) ||
+            /\b(manager|head)\b/i.test(roleStr)
+          ) {
             mobPayload.role = 'manager';
           } else {
             mobPayload.role = 'employee';

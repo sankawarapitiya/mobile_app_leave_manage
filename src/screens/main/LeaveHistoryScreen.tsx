@@ -8,6 +8,7 @@ import {
   Pressable,
   Alert,
   Platform,
+  ScrollView,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Clock } from 'lucide-react-native';
@@ -17,12 +18,15 @@ import { leaveService } from '../../services/firebase/leaveService';
 import { LeaveRequest, LeaveRequestStatus } from '../../types';
 import { LeaveRequestCard } from '../../components/LeaveRequestCard';
 import { triggerHaptic } from '../../utils/haptics';
+import { toast } from '../../utils/toast';
+import { useResponsiveLayout } from '../../utils/responsive';
 
 type FilterTab = 'all' | LeaveRequestStatus;
 
 const TABS: { key: FilterTab; label: string }[] = [
   { key: 'all', label: 'All' },
-  { key: 'pending', label: 'Pending' },
+  { key: 'pending', label: 'Stage 1' },
+  { key: 'awaiting_confirmation', label: 'Stage 2' },
   { key: 'approved', label: 'Approved' },
   { key: 'rejected', label: 'Rejected' },
 ];
@@ -30,6 +34,7 @@ const TABS: { key: FilterTab; label: string }[] = [
 export const LeaveHistoryScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
   const { colors, typography, borderRadius } = useTheme();
+  const { horizontalPadding } = useResponsiveLayout();
   const user = useAuthStore((s) => s.user);
   const userId = user?.uid;
   const orgId = user?.orgId;
@@ -54,6 +59,7 @@ export const LeaveHistoryScreen: React.FC = () => {
     const counts: Record<FilterTab, number> = {
       all: requests.length,
       pending: 0,
+      awaiting_confirmation: 0,
       approved: 0,
       rejected: 0,
       cancelled: 0,
@@ -86,6 +92,7 @@ export const LeaveHistoryScreen: React.FC = () => {
               if (userId) {
                 await leaveService.cancelLeaveRequest(requestId, userId, orgId);
                 triggerHaptic.success();
+                toast.success('Leave request cancelled', 'Your leave balance has been restored.');
               }
             },
           },
@@ -120,7 +127,8 @@ export const LeaveHistoryScreen: React.FC = () => {
         styles.container,
         {
           backgroundColor: colors.background,
-          paddingTop: Math.max(insets.top, 16) + 12,
+          paddingTop: Math.max(insets.top, 12) + 8,
+          paddingHorizontal: horizontalPadding,
         },
       ]}
     >
@@ -129,74 +137,79 @@ export const LeaveHistoryScreen: React.FC = () => {
         <Text style={[typography.h1, { color: colors.textPrimary }]}>
           My Leave History
         </Text>
-        <Text style={[typography.body1, { color: colors.textSecondary, marginTop: 2 }]}>
-          Track your requests, manager approvals, and cancellation history
+        <Text style={[typography.body2, { color: colors.textSecondary, marginTop: 2 }]}>
+          Track your 2-stage approvals, confirmations, and past leave requests
         </Text>
       </View>
 
-      {/* Segmented Filter Tabs */}
-      <View
-        style={[
-          styles.tabBar,
-          {
-            backgroundColor: colors.surfaceSubtle,
-            borderRadius: borderRadius.lg,
-          },
-        ]}
-      >
-        {TABS.map((tab) => {
-          const isActive = activeTab === tab.key;
-          const count = tabCounts[tab.key];
+      {/* Responsive Horizontally Scrollable Filter Pills */}
+      <View style={{ marginBottom: 14 }}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={[
+            styles.tabBar,
+            {
+              backgroundColor: colors.surfaceSubtle,
+              borderRadius: borderRadius.lg,
+            },
+          ]}
+        >
+          {TABS.map((tab) => {
+            const isActive = activeTab === tab.key;
+            const count = tabCounts[tab.key];
 
-          return (
-            <Pressable
-              key={tab.key}
-              onPress={() => {
-                triggerHaptic.selection();
-                setActiveTab(tab.key);
-              }}
-              style={[
-                styles.tabItem,
-                {
-                  backgroundColor: isActive ? colors.card : 'transparent',
-                  borderRadius: borderRadius.md,
-                },
-              ]}
-            >
-              <Text
+            return (
+              <Pressable
+                key={tab.key}
+                onPress={() => {
+                  triggerHaptic.selection();
+                  setActiveTab(tab.key);
+                }}
                 style={[
-                  typography.subtitle2,
+                  styles.tabItem,
                   {
-                    color: isActive ? colors.primary : colors.textSecondary,
-                    fontSize: 13,
+                    backgroundColor: isActive ? colors.card : 'transparent',
+                    borderRadius: borderRadius.md,
                   },
                 ]}
               >
-                {tab.label}
-              </Text>
-              {count > 0 && (
-                <View
+                <Text
                   style={[
-                    styles.countPill,
+                    typography.subtitle2,
                     {
-                      backgroundColor: isActive ? colors.primaryLight : colors.border,
-                      borderRadius: borderRadius.full,
+                      color: isActive ? colors.primary : colors.textSecondary,
+                      fontSize: 12.5,
+                      fontWeight: isActive ? '700' : '600',
                     },
                   ]}
                 >
-                  <Text
+                  {tab.label}
+                </Text>
+                {count > 0 && (
+                  <View
                     style={[
-                      typography.caption,
-                      { color: isActive ? '#FFFFFF' : colors.textSecondary, fontSize: 10 },
+                      styles.countPill,
+                      {
+                        backgroundColor: isActive ? colors.primary : colors.border,
+                        borderRadius: borderRadius.full,
+                      },
                     ]}
                   >
-                    {count}
-                  </Text>
-                </View>
-              )}
-            </Pressable>
-          );
-        })}
+                    <Text
+                      style={[
+                        typography.caption,
+                        { color: isActive ? '#FFFFFF' : colors.textSecondary, fontSize: 10, fontWeight: '700' },
+                      ]}
+                    >
+                      {count}
+                    </Text>
+                  </View>
+                )}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
       </View>
 
       {/* Requests Feed */}
@@ -245,23 +258,26 @@ export const LeaveHistoryScreen: React.FC = () => {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    paddingHorizontal: 20,
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
   },
   header: {
-    marginBottom: 16,
+    marginBottom: 14,
   },
   tabBar: {
     flexDirection: 'row',
     padding: 4,
-    marginBottom: 16,
+    gap: 4,
+    minWidth: '100%',
   },
   tabItem: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 8,
-    gap: 4,
+    paddingHorizontal: 13,
+    gap: 5,
   },
   countPill: {
     paddingHorizontal: 5,

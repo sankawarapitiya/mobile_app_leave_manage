@@ -18,7 +18,7 @@ import { formatDateRange } from '../utils/dateUtils';
 interface ManagerReviewModalProps {
   visible: boolean;
   request: LeaveRequest | null;
-  decision: 'approved' | 'rejected' | null;
+  decision: 'approved' | 'confirmed' | 'rejected' | null;
   onClose: () => void;
   onSubmit: (comment: string) => Promise<void>;
 }
@@ -36,7 +36,8 @@ export const ManagerReviewModal: React.FC<ManagerReviewModalProps> = ({
 
   if (!request || !decision) return null;
 
-  const isApprove = decision === 'approved';
+  const isApprove = decision === 'approved' || decision === 'confirmed';
+  const isConfirmStage2 = decision === 'confirmed' || request.status === 'awaiting_confirmation';
 
   const handleConfirm = async () => {
     setIsSubmitting(true);
@@ -85,7 +86,11 @@ export const ManagerReviewModal: React.FC<ManagerReviewModalProps> = ({
             </View>
             <View style={{ flex: 1 }}>
               <Text style={[typography.h3, { color: colors.textPrimary }]}>
-                {isApprove ? 'Approve Leave Request' : 'Reject Leave Request'}
+                {!isApprove
+                  ? 'Reject Leave Request'
+                  : isConfirmStage2
+                  ? 'Stage 2: Confirm Leave'
+                  : 'Stage 1: Approve Leave'}
               </Text>
               <Text style={[typography.caption, { color: colors.textSecondary }]}>
                 {request.userName} • {request.department}

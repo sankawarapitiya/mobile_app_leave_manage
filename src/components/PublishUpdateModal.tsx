@@ -32,6 +32,7 @@ import {
   CURRENT_VERSION_CODE,
 } from '../services/updateService';
 import { triggerHaptic } from '../utils/haptics';
+import { toast } from '../utils/toast';
 
 interface PublishUpdateModalProps {
   visible: boolean;
@@ -61,7 +62,7 @@ export const PublishUpdateModal: React.FC<PublishUpdateModalProps> = ({
   const [folderUrl, setFolderUrl] = useState('');
   const [releaseNotes, setReleaseNotes] = useState('');
   const [fileSize, setFileSize] = useState('');
-  const [forceUpdate, setForceUpdate] = useState(false);
+  const [forceUpdate, setForceUpdate] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -114,14 +115,13 @@ export const PublishUpdateModal: React.FC<PublishUpdateModalProps> = ({
 
     if (res.success) {
       triggerHaptic.success();
-      setStatusMessage({
-        type: 'success',
-        text: `⚡ Update v${cleanVer} (${cleanCode}) successfully published from AttendanceApp_Releases! All employee devices will now receive this update.`,
-      });
-      setTimeout(() => {
-        onSuccess?.();
-        onClose();
-      }, 1800);
+      onClose();
+      onSuccess?.();
+      toast.success(
+        'Update published',
+        `v${cleanVer} (build ${cleanCode}) is live. Older versions will be locked out.`,
+        5000
+      );
     } else {
       triggerHaptic.error();
       setStatusMessage({
@@ -180,14 +180,13 @@ export const PublishUpdateModal: React.FC<PublishUpdateModalProps> = ({
 
     if (res.success) {
       triggerHaptic.success();
-      setStatusMessage({
-        type: 'success',
-        text: `App update v${cleanVersion} (${parsedCode}) published to Cloud Firestore! All employee apps will now receive this update.`,
-      });
-      setTimeout(() => {
-        onSuccess?.();
-        onClose();
-      }, 1800);
+      onClose();
+      onSuccess?.();
+      toast.success(
+        'Update published',
+        `v${cleanVersion} (build ${parsedCode}) is live. Older versions will be locked out.`,
+        5000
+      );
     } else {
       triggerHaptic.error();
       setStatusMessage({

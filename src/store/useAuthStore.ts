@@ -7,6 +7,9 @@ import {
   AttendanceRecord,
   DailyAttendanceSummary,
   EmployeeMobileAccess,
+  DepartmentInfo,
+  ApproverRoleInfo,
+  AppUpdateInfo,
 } from '../types';
 import {
   authService,
@@ -14,16 +17,94 @@ import {
   DEFAULT_ORG_NAME,
   normalizeOrgId,
 } from '../services/firebase/authService';
+import { leaveService } from '../services/firebase/leaveService';
+import {
+  checkForAppUpdate,
+  subscribeToVersionGate,
+} from '../services/updateService';
 import {
   getUserBiometricId,
   isManagerOrAdminUser,
+  parseApproverIds,
+  parseApproverNames,
   resolveEffectiveRole,
 } from '../utils/userUtils';
+import {
+  DEFAULT_RBAC_POLICY,
+  RbacModuleKey,
+  RbacPolicyState,
+  evaluateMobileModuleAccess,
+  normalizeMobileRbacPolicy,
+} from '../utils/rbacPolicy';
 
 const AUTH_USER_KEY = '@auth_user_profile';
 const ORG_KEY = '@auth_selected_org';
 let unsubscribeMobileUsers: (() => void) | null = null;
 let subscribedMobileUsersOrgId: string | null = null;
+let unsubscribeDepartments: (() => void) | null = null;
+let subscribedDepartmentsOrgId: string | null = null;
+let unsubscribeRbacPolicy: (() => void) | null = null;
+let unsubscribeVersionGate: (() => void) | null = null;
+let subscribedVersionOrgId: string | null = null;
+
+function disconnectAllStoreListeners() {
+  if (unsubscribeMobileUsers) {
+    unsubscribeMobileUsers();
+    unsubscribeMobileUsers = null;
+    subscribedMobileUsersOrgId = null;
+  }
+  if (unsubscribeDepartments) {
+    unsubscribeDepartments();
+    unsubscribeDepartments = null;
+    subscribedDepartmentsOrgId = null;
+  }
+  if (unsubscribeRbacPolicy) {
+    unsubscribeRbacPolicy();
+    unsubscribeRbacPolicy = null;
+  }
+}
+
+function computeApproverRoleInfo(
+  user: UserProfile | null,
+  departments: DepartmentInfo[]
+): ApproverRoleInfo {
+  if (!user || !departments || departments.length === 0) {
+    return { isApprover: false, stage1Departments: [], stage2Departments: [] };
+  }
+  const bioId = String(getUserBiometricId(user) || '').replace(/^emp_/, '').trim();
+  const cleanUid = String(user.uid || '').replace(/^emp_/, '').trim();
+  const cleanName = String(user.fullName || '').trim().toLowerCase();
+
+  const stage1Departments: string[] = [];
+  const stage2Departments: string[] = [];
+
+  for (const d of departments) {
+    const a1Ids = parseApproverIds(d.approver1Ids?.length ? d.approver1Ids : d.approver1Id);
+    const a2Ids = parseApproverIds(d.approver2Ids?.length ? d.approver2Ids : d.approver2Id);
+    const a1Names = parseApproverNames(d.approver1Names?.length ? d.approver1Names : d.approver1Name).map((n) =>
+      n.toLowerCase()
+    );
+    const a2Names = parseApproverNames(d.approver2Names?.length ? d.approver2Names : d.approver2Name).map((n) =>
+      n.toLowerCase()
+    );
+
+    const matchesA1 =
+      (a1Ids.length > 0 && ((bioId && a1Ids.includes(bioId)) || (cleanUid && a1Ids.includes(cleanUid)))) ||
+      (a1Ids.length === 0 && cleanName && a1Names.includes(cleanName));
+    const matchesA2 =
+      (a2Ids.length > 0 && ((bioId && a2Ids.includes(bioId)) || (cleanUid && a2Ids.includes(cleanUid)))) ||
+      (a2Ids.length === 0 && cleanName && a2Names.includes(cleanName));
+
+    if (matchesA1) stage1Departments.push(d.name);
+    if (matchesA2) stage2Departments.push(d.name);
+  }
+
+  return {
+    isApprover: stage1Departments.length > 0 || stage2Departments.length > 0,
+    stage1Departments,
+    stage2Departments,
+  };
+}
 
 interface AuthState {
   user: UserProfile | null;
@@ -38,8 +119,16 @@ interface AuthState {
   recentPunches: AttendanceRecord[];
   dailyAttendance: DailyAttendanceSummary[];
   mobileAppUsers: EmployeeMobileAccess[];
+  departments: DepartmentInfo[];
+  approverInfo: ApproverRoleInfo;
+  rbacPolicy: RbacPolicyState;
+  isVersionLocked: boolean;
+  versionLockInfo: AppUpdateInfo | null;
 
   initialize: () => Promise<void>;
+  recheckVersionGate: () => Promise<void>;
+  loadDepartments: (force?: boolean) => void;
+  canAccessModule: (moduleKey: RbacModuleKey, minLevel?: 'view' | 'manage') => boolean;
   login: (identifier: string, password: string, orgId?: string) => Promise<void>;
   signup: (
     email: string,
@@ -98,6 +187,69 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   recentPunches: [],
   dailyAttendance: [],
   mobileAppUsers: [],
+  departments: [],
+  approverInfo: { isApprover: false, stage1Departments: [], stage2Departments: [] },
+  rbacPolicy: DEFAULT_RBAC_POLICY,
+  isVersionLocked: false,
+  versionLockInfo: null,
+
+  recheckVersionGate: async () => {
+    const orgId = normalizeOrgId(get().user?.orgId || get().currentOrgId || DEFAULT_ORG_ID);
+    const check = await checkForAppUpdate(orgId);
+    if (check.isUpdateAvailable && check.updateInfo) {
+      disconnectAllStoreListeners();
+      set({
+        isVersionLocked: true,
+        versionLockInfo: { ...check.updateInfo, forceUpdate: true },
+        recentPunches: [],
+        dailyAttendance: [],
+        mobileAppUsers: [],
+        departments: [],
+      });
+    } else {
+      const wasLocked = get().isVersionLocked;
+      set({ isVersionLocked: false, versionLockInfo: null });
+      if (wasLocked && get().isAuthenticated) {
+        get().loadRecentPunches();
+        get().loadDepartments(true);
+      }
+    }
+  },
+
+  canAccessModule: (moduleKey, minLevel = 'view') => {
+    const state = get();
+    return evaluateMobileModuleAccess(
+      state.rbacPolicy,
+      state.user,
+      state.approverInfo,
+      moduleKey,
+      minLevel
+    );
+  },
+
+  loadDepartments: (force = false) => {
+    if (get().isVersionLocked) return;
+    const orgId = normalizeOrgId(get().currentOrgId || get().user?.orgId || DEFAULT_ORG_ID);
+    if (!force && unsubscribeDepartments && subscribedDepartmentsOrgId === orgId) {
+      return;
+    }
+    if (unsubscribeDepartments) {
+      unsubscribeDepartments();
+      unsubscribeDepartments = null;
+    }
+    if (unsubscribeRbacPolicy) {
+      unsubscribeRbacPolicy();
+      unsubscribeRbacPolicy = null;
+    }
+    subscribedDepartmentsOrgId = orgId;
+    unsubscribeDepartments = leaveService.subscribeToDepartments(orgId, (depts) => {
+      const approverInfo = computeApproverRoleInfo(get().user, depts);
+      set({ departments: depts, approverInfo });
+    });
+    unsubscribeRbacPolicy = leaveService.subscribeToRbacPolicy(orgId, (rawPolicy) => {
+      set({ rbacPolicy: normalizeMobileRbacPolicy(rawPolicy) });
+    });
+  },
 
   initialize: async () => {
     set({ isLoading: true });
@@ -109,6 +261,50 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       const currentOrgId = matchedOrg ? matchedOrg.orgId : DEFAULT_ORG_ID;
       const currentOrgName = matchedOrg ? matchedOrg.organizationName : DEFAULT_ORG_NAME;
+
+      // Start live strict version gate subscription for this organization
+      if (unsubscribeVersionGate && subscribedVersionOrgId !== currentOrgId) {
+        unsubscribeVersionGate();
+        unsubscribeVersionGate = null;
+      }
+      if (!unsubscribeVersionGate) {
+        subscribedVersionOrgId = currentOrgId;
+        unsubscribeVersionGate = subscribeToVersionGate(currentOrgId, (res) => {
+          if (res.isUpdateAvailable && res.updateInfo) {
+            disconnectAllStoreListeners();
+            set({
+              isVersionLocked: true,
+              versionLockInfo: { ...res.updateInfo, forceUpdate: true },
+              recentPunches: [],
+              dailyAttendance: [],
+              mobileAppUsers: [],
+              departments: [],
+              isLoading: false,
+            });
+          } else if (get().isVersionLocked) {
+            set({ isVersionLocked: false, versionLockInfo: null });
+            if (get().isAuthenticated) {
+              get().loadRecentPunches();
+              get().loadDepartments(true);
+            }
+          }
+        });
+      }
+
+      // Enforce mandatory latest version gate BEFORE restoring session or connecting to database
+      const versionCheck = await checkForAppUpdate(currentOrgId);
+      if (versionCheck.isUpdateAvailable && versionCheck.updateInfo) {
+        disconnectAllStoreListeners();
+        set({
+          currentOrgId,
+          currentOrgName,
+          availableOrganizations: orgs,
+          isVersionLocked: true,
+          versionLockInfo: { ...versionCheck.updateInfo, forceUpdate: true },
+          isLoading: false,
+        });
+        return;
+      }
 
       // 2. Fetch saved user
       const savedUserStr = await AsyncStorage.getItem(AUTH_USER_KEY);
@@ -126,8 +322,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           isLoading: false,
         });
 
-        // Load recent attendance punches in background
+        // Load recent attendance punches & department approver assignments in background
         get().loadRecentPunches();
+        get().loadDepartments(true);
         return;
       }
 
@@ -201,9 +398,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       recentPunches: [],
       dailyAttendance: [],
       mobileAppUsers: [],
+      departments: [],
+      approverInfo: { isApprover: false, stage1Departments: [], stage2Departments: [] },
       syncError: null,
     });
     get().loadRecentPunches();
+    get().loadDepartments(true);
   },
 
   verifyOrg: async (orgId: string) => {
@@ -230,8 +430,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         isLoading: false,
       });
 
-      // Load attendance punches
+      // Load attendance punches & department approver assignments
       get().loadRecentPunches();
+      get().loadDepartments(true);
     } catch (err: any) {
       set({ isLoading: false, error: err.message || 'Login failed' });
       throw err;
@@ -307,6 +508,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       unsubscribeMobileUsers = null;
       subscribedMobileUsersOrgId = null;
     }
+    if (unsubscribeDepartments) {
+      unsubscribeDepartments();
+      unsubscribeDepartments = null;
+      subscribedDepartmentsOrgId = null;
+    }
+    if (unsubscribeRbacPolicy) {
+      unsubscribeRbacPolicy();
+      unsubscribeRbacPolicy = null;
+    }
 
     set({
       user: null,
@@ -315,6 +525,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       recentPunches: [],
       dailyAttendance: [],
       mobileAppUsers: [],
+      departments: [],
+      approverInfo: { isApprover: false, stage1Departments: [], stage2Departments: [] },
+      rbacPolicy: DEFAULT_RBAC_POLICY,
       isLoading: false,
       error: null,
       syncError: null,

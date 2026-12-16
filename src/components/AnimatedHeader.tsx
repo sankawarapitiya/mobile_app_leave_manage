@@ -1,15 +1,21 @@
 import React, { useState } from 'react';
 import { View, Text, StyleSheet, Image, Pressable, Modal } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Moon, Sun, Shield, User, LogOut } from 'lucide-react-native';
+import { LinearGradient } from 'expo-linear-gradient';
+import { Moon, Sun, Shield, User, LogOut, Bell } from 'lucide-react-native';
 import { useTheme } from '../theme/ThemeContext';
 import { useAuthStore } from '../store/useAuthStore';
 import { triggerHaptic } from '../utils/haptics';
+import { useResponsiveLayout } from '../utils/responsive';
 import { isManagerOrAdminUser } from '../utils/userUtils';
+import { useApprovalNotifications } from './ApprovalNotificationCenter';
 
 export const AnimatedHeader: React.FC = React.memo(() => {
   const insets = useSafeAreaInsets();
   const { colors, typography, isDark, toggleTheme, borderRadius, elevation } = useTheme();
+  const { isCompact, horizontalPadding } = useResponsiveLayout();
+  const { actionableCount, canReceiveApprovals, openNotificationModal } =
+    useApprovalNotifications();
   const user = useAuthStore((s) => s.user);
   const activeRole = useAuthStore((s) => s.activeRole);
   const logout = useAuthStore((s) => s.logout);
@@ -47,7 +53,8 @@ export const AnimatedHeader: React.FC = React.memo(() => {
       style={[
         styles.container,
         {
-          paddingTop: Math.max(insets.top, 12) + 8,
+          paddingTop: Math.max(insets.top, 8) + 6,
+          paddingHorizontal: horizontalPadding,
           backgroundColor: colors.background,
           borderBottomColor: colors.border,
         },
@@ -56,23 +63,34 @@ export const AnimatedHeader: React.FC = React.memo(() => {
       <View style={styles.topRow}>
         {/* User Info Left */}
         <View style={styles.userProfile}>
-          {user?.avatarUrl ? (
-            <Image source={{ uri: user.avatarUrl }} style={styles.avatar} />
-          ) : (
-            <View style={[styles.avatarFallback, { backgroundColor: colors.primary }]}>
-              <Text style={styles.avatarInitials}>
-                {user?.fullName?.charAt(0) || 'U'}
-              </Text>
-            </View>
-          )}
+          <View style={styles.avatarWrap}>
+            {user?.avatarUrl ? (
+              <Image source={{ uri: user.avatarUrl }} style={styles.avatar} />
+            ) : (
+              <LinearGradient
+                colors={isDark ? ['#2563EB', '#4F46E5'] : ['#1D4ED8', '#3B82F6']}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={styles.avatarFallback}
+              >
+                <Text style={styles.avatarInitials}>
+                  {user?.fullName?.charAt(0) || 'U'}
+                </Text>
+              </LinearGradient>
+            )}
+            <View style={[styles.onlineDot, { borderColor: colors.background }]} />
+          </View>
 
           <View style={styles.nameBlock}>
-            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+            <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 11 }]}>
               {getGreeting()},
             </Text>
             <Text
               numberOfLines={1}
-              style={[typography.h3, { color: colors.textPrimary }]}
+              style={[
+                typography.h3,
+                { color: colors.textPrimary, fontSize: isCompact ? 15 : 17 },
+              ]}
             >
               {user?.fullName || 'Colleague'}
             </Text>
@@ -85,15 +103,18 @@ export const AnimatedHeader: React.FC = React.memo(() => {
                 },
               ]}
             >
-              <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 10 }]}>
-                {user?.department || 'Engineering'} • {user?.designation || 'Specialist'}
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textTertiary, fontSize: 10 }]}
+              >
+                {user?.department || 'General'} • {user?.designation || 'Staff'}
               </Text>
             </View>
           </View>
         </View>
 
         {/* Right Controls: Role Badge & Theme Switch */}
-        <View style={styles.controlsRow}>
+        <View style={[styles.controlsRow, { gap: isCompact ? 5 : 7 }]}>
           {/* Role Badge (Locked per user role) */}
           <View
             accessibilityLabel={isUserAdmin ? 'Admin View' : 'Staff View'}
@@ -101,18 +122,20 @@ export const AnimatedHeader: React.FC = React.memo(() => {
               styles.rolePill,
               {
                 backgroundColor: showManagerBadge
-                  ? colors.primaryLight
+                  ? isDark
+                    ? '#2563EB'
+                    : colors.primary
                   : colors.surfaceSubtle,
-                borderColor: colors.border,
+                borderColor: showManagerBadge ? 'transparent' : colors.border,
                 borderRadius: borderRadius.full,
-                opacity: 0.95,
+                paddingHorizontal: isCompact ? 8 : 10,
               },
             ]}
           >
             {showManagerBadge ? (
-              <Shield size={12} color="#FFFFFF" strokeWidth={2.5} />
+              <Shield size={11} color="#FFFFFF" strokeWidth={2.5} />
             ) : (
-              <User size={12} color={colors.textSecondary} strokeWidth={2.5} />
+              <User size={11} color={colors.textSecondary} strokeWidth={2.5} />
             )}
             <Text
               style={[
@@ -120,14 +143,42 @@ export const AnimatedHeader: React.FC = React.memo(() => {
                 {
                   color: showManagerBadge ? '#FFFFFF' : colors.textSecondary,
                   fontWeight: '700',
-                  fontSize: 11,
-                  textTransform: 'capitalize',
+                  fontSize: 10.5,
                 },
               ]}
             >
-              {isUserAdmin ? 'Admin View' : 'Staff'}
+              {isUserAdmin ? (isCompact ? 'Admin' : 'Admin View') : 'Staff'}
             </Text>
           </View>
+
+          {/* Approval Notification Bell Button */}
+          {canReceiveApprovals && (
+            <Pressable
+              onPress={openNotificationModal}
+              accessibilityLabel={`Approval notifications: ${actionableCount} pending`}
+              style={[
+                styles.iconBtn,
+                {
+                  backgroundColor:
+                    actionableCount > 0 ? colors.primary + '1C' : colors.surfaceSubtle,
+                  borderRadius: borderRadius.full,
+                  position: 'relative',
+                },
+              ]}
+            >
+              <Bell
+                size={16}
+                color={actionableCount > 0 ? colors.primary : colors.textSecondary}
+              />
+              {actionableCount > 0 && (
+                <View style={styles.bellBadge}>
+                  <Text style={styles.bellBadgeText}>
+                    {actionableCount > 9 ? '9+' : actionableCount}
+                  </Text>
+                </View>
+              )}
+            </Pressable>
+          )}
 
           {/* Theme Toggle Button */}
           <Pressable
@@ -264,8 +315,23 @@ const styles = StyleSheet.create({
   userProfile: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 10,
     flex: 1,
+    minWidth: 0,
+    marginRight: 8,
+  },
+  avatarWrap: {
+    position: 'relative',
+  },
+  onlineDot: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
+    width: 11,
+    height: 11,
+    borderRadius: 6,
+    backgroundColor: '#10B981',
+    borderWidth: 2,
   },
   avatar: {
     width: 44,
@@ -307,10 +373,27 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   iconBtn: {
-    width: 36,
-    height: 36,
+    width: 34,
+    height: 34,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  bellBadge: {
+    position: 'absolute',
+    top: -2,
+    right: -2,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: '#EF4444',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 3,
+  },
+  bellBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9.5,
+    fontWeight: '800',
   },
   modalOverlay: {
     flex: 1,

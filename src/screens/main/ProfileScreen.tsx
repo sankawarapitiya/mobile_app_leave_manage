@@ -53,14 +53,19 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
     logout,
     currentOrgId,
     currentOrgName,
+    rbacPolicy,
+    canAccessModule,
   } = useAuthStore(
     useShallow((s) => ({
       user: s.user,
       logout: s.logout,
       currentOrgId: s.currentOrgId,
       currentOrgName: s.currentOrgName,
+      rbacPolicy: s.rbacPolicy,
+      canAccessModule: s.canAccessModule,
     }))
   );
+  void rbacPolicy;
   const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
 
   // App Update states
@@ -573,8 +578,8 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
               </View>
             )}
 
-            {/* Manager / Admin: Option to publish a new APK link */}
-            {isManager && (
+            {/* System Settings / Releases RBAC Guard: Option to publish a new APK link */}
+            {canAccessModule('api_settings', 'manage') && (
               <Pressable
                 onPress={() => {
                   triggerHaptic.selection();
@@ -720,7 +725,10 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    paddingHorizontal: 20,
+    paddingHorizontal: 18,
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
   },
   profileCard: {
     alignItems: 'center',

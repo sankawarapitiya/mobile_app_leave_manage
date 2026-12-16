@@ -7,7 +7,6 @@ import {
   Pressable,
   TextInput,
   Modal,
-  Alert,
   Platform,
   Switch,
 } from 'react-native';
@@ -33,7 +32,15 @@ import { useTheme } from '../theme/ThemeContext';
 import { useAuthStore } from '../store/useAuthStore';
 import { EmployeeMobileAccess, UserRole } from '../types';
 import { CustomButton } from './CustomButton';
+import {
+  DropdownSelect,
+  DropdownOption,
+  EMPLOYEE_ROLE_OPTIONS,
+  SYSTEM_PERMISSION_ROLE_OPTIONS,
+} from './DropdownSelect';
 import { triggerHaptic } from '../utils/haptics';
+import { toast } from '../utils/toast';
+import { isAdminDesignationOrRole } from '../utils/userUtils';
 
 interface EmployeeAccessCardProps {
   item: EmployeeMobileAccess;
@@ -334,7 +341,9 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
     currentOrgId,
     currentOrgName,
     mobileAppUsers,
+    departments,
     loadMobileAppUsers,
+    loadDepartments,
     setEmployeeMobileAccess,
     setEmployeePin,
     updateEmployeeMobileDetails,
@@ -344,7 +353,9 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
       currentOrgId: s.currentOrgId,
       currentOrgName: s.currentOrgName,
       mobileAppUsers: s.mobileAppUsers,
+      departments: s.departments,
       loadMobileAppUsers: s.loadMobileAppUsers,
+      loadDepartments: s.loadDepartments,
       setEmployeeMobileAccess: s.setEmployeeMobileAccess,
       setEmployeePin: s.setEmployeePin,
       updateEmployeeMobileDetails: s.updateEmployeeMobileDetails,
@@ -375,13 +386,35 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
   const [editPhone, setEditPhone] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('employee');
+  const [editSystemRoleKey, setEditSystemRoleKey] = useState<'staff' | 'approver' | 'manager' | 'admin'>('staff');
   const [editMobileEnabled, setEditMobileEnabled] = useState(false);
   const [editPin, setEditPin] = useState('');
   const [isSavingManage, setIsSavingManage] = useState(false);
 
+  const departmentOptions = useMemo<DropdownOption[]>(() => {
+    const map = new Map<string, string>();
+    map.set('general', 'General');
+    for (const d of departments || []) {
+      const n = String(d?.name || '').trim();
+      if (n) map.set(n.toLowerCase(), n);
+    }
+    for (const u of mobileAppUsers || []) {
+      const n = String(u?.department || '').trim();
+      if (n && n !== '-') map.set(n.toLowerCase(), n);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => {
+        if (a.toLowerCase() === 'general') return -1;
+        if (b.toLowerCase() === 'general') return 1;
+        return a.localeCompare(b);
+      })
+      .map((name) => ({ label: name, value: name }));
+  }, [departments, mobileAppUsers]);
+
   useEffect(() => {
     loadMobileAppUsers();
-  }, [currentOrgId, loadMobileAppUsers]);
+    loadDepartments();
+  }, [currentOrgId, loadMobileAppUsers, loadDepartments]);
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -420,9 +453,13 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
           phone: emp.phone,
         });
         triggerHaptic.success();
+        toast.success(
+          nextState ? 'Mobile login enabled' : 'Mobile login disabled',
+          `${emp.name} ${nextState ? 'can now' : 'can no longer'} sign in to the mobile app.`
+        );
       } catch (err: any) {
         triggerHaptic.error();
-        Alert.alert('Error', err.message || 'Failed to update mobile login access');
+        toast.error('Could not update access', err.message || 'Failed to update mobile login access');
       }
     },
     [setEmployeeMobileAccess]
@@ -442,7 +479,7 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
     if (!targetEmployee) return;
     const cleanPin = pinValue.trim();
     if (cleanPin.length < 3 || cleanPin.length > 8) {
-      Alert.alert('Invalid PIN', 'Please enter a 4-8 digit numeric PIN for mobile login.');
+      toast.error('Invalid PIN', 'Please enter a 4-8 digit numeric PIN for mobile login.');
       return;
     }
 
@@ -450,15 +487,18 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
     try {
       await setEmployeePin(targetEmployee.rawUserId, cleanPin);
       triggerHaptic.success();
+      const savedName = targetEmployee.name;
+      const savedLoginId = targetEmployee.rawUserId;
       setPinModalVisible(false);
       setTargetEmployee(null);
-      Alert.alert(
-        'PIN Saved Successfully',
-        `Mobile login is now activated for ${targetEmployee.name}.\n\nLogin Identifier: ${targetEmployee.rawUserId} (or ${targetEmployee.employeeServiceId || targetEmployee.email})\nLogin PIN: ${cleanPin}`
+      toast.success(
+        'PIN saved',
+        `Mobile login activated for ${savedName}. Login ID: ${savedLoginId}.`,
+        5000
       );
     } catch (err: any) {
       triggerHaptic.error();
-      Alert.alert('PIN Error', err.message || 'Failed to save employee PIN');
+      toast.error('PIN error', err.message || 'Failed to save employee PIN');
     } finally {
       setIsSavingPin(false);
     }
@@ -470,15 +510,49 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
     setEditingEmployee(emp);
     setEditName(emp.name || '');
     setEditDepartment(emp.department || 'General');
-    setEditDesignation(emp.designation || 'Staff Member');
+    const desig = emp.designation && emp.designation !== 'Staff Member' ? emp.designation : emp.role || 'Staff';
+    setEditDesignation(desig);
     setEditServiceId(emp.employeeServiceId || '');
     setEditPhone(emp.phone || '');
     setEditEmail(emp.email || '');
     setEditRole(emp.mobileRole || 'employee');
+    const dLower = String(desig || '').trim().toLowerCase();
+    if (isAdminDesignationOrRole(dLower) || isAdminDesignationOrRole(emp.role)) {
+      setEditSystemRoleKey('admin');
+    } else if (emp.mobileRole === 'manager' || /\bmanager\b/i.test(dLower)) {
+      setEditSystemRoleKey('manager');
+    } else if (dLower.includes('approver')) {
+      setEditSystemRoleKey('approver');
+    } else {
+      setEditSystemRoleKey('staff');
+    }
     setEditMobileEnabled(Boolean(emp.isMobileEnabled));
     setEditPin(emp.pin || '');
     setManageModalVisible(true);
   }, []);
+
+  const handleSelectSystemRole = useCallback(
+    (nextKey: string) => {
+      const key = nextKey as 'staff' | 'approver' | 'manager' | 'admin';
+      setEditSystemRoleKey(key);
+      const curDesigLower = editDesignation.trim().toLowerCase();
+      const genericRoles = ['staff', 'staff member', 'department approver', 'manager', 'admin', ''];
+      if (key === 'admin') {
+        setEditRole('manager');
+        if (genericRoles.includes(curDesigLower)) setEditDesignation('Admin');
+      } else if (key === 'manager') {
+        setEditRole('manager');
+        if (genericRoles.includes(curDesigLower)) setEditDesignation('Manager');
+      } else if (key === 'approver') {
+        setEditRole('employee');
+        if (genericRoles.includes(curDesigLower)) setEditDesignation('Department Approver');
+      } else {
+        setEditRole('employee');
+        if (genericRoles.includes(curDesigLower)) setEditDesignation('Staff');
+      }
+    },
+    [editDesignation]
+  );
 
   // Save Manage Details
   const handleSaveManage = async () => {
@@ -497,11 +571,13 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
         pin: editPin.trim() || undefined,
       });
       triggerHaptic.success();
+      const savedName = editName.trim() || editingEmployee.name;
       setManageModalVisible(false);
       setEditingEmployee(null);
+      toast.success('Employee updated', `${savedName}'s details were saved.`);
     } catch (err: any) {
       triggerHaptic.error();
-      Alert.alert('Update Error', err.message || 'Failed to update employee details');
+      toast.error('Update failed', err.message || 'Failed to update employee details');
     } finally {
       setIsSavingManage(false);
     }
@@ -526,7 +602,7 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
         filterMode === 'all' ||
         (filterMode === 'enabled' && emp.isMobileEnabled) ||
         (filterMode === 'disabled' && !emp.isMobileEnabled) ||
-        (filterMode === 'managers' && (emp.mobileRole === 'manager' || emp.role.toLowerCase().includes('admin')));
+        (filterMode === 'managers' && (emp.mobileRole === 'manager' || isAdminDesignationOrRole(emp.role)));
 
       return matchQuery && matchFilter;
     });
@@ -538,7 +614,7 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
     let managers = 0;
     for (const u of mobileAppUsers) {
       if (u.isMobileEnabled) enabled += 1;
-      if (u.mobileRole === 'manager' || u.role.toLowerCase().includes('admin')) managers += 1;
+      if (u.mobileRole === 'manager' || isAdminDesignationOrRole(u.role)) managers += 1;
     }
     const total = mobileAppUsers.length;
     return {
@@ -1073,63 +1149,16 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
                     />
                   </View>
 
-                  {/* Role Selector */}
-                  <View>
-                    <Text style={[typography.caption, { color: colors.textSecondary, marginBottom: 6, fontWeight: '700' }]}>
-                      MOBILE APP ROLE PERMISSION
-                    </Text>
-                    <View style={styles.roleBtnGroup}>
-                      <Pressable
-                        onPress={() => setEditRole('employee')}
-                        style={[
-                          styles.roleSelectBtn,
-                          {
-                            backgroundColor: editRole === 'employee' ? colors.primary : colors.inputBg,
-                            borderColor: colors.border,
-                            borderRadius: borderRadius.md,
-                          },
-                        ]}
-                      >
-                        <User size={15} color={editRole === 'employee' ? '#FFFFFF' : colors.textSecondary} />
-                        <Text
-                          style={[
-                            typography.caption,
-                            {
-                              color: editRole === 'employee' ? '#FFFFFF' : colors.textPrimary,
-                              fontWeight: '700',
-                            },
-                          ]}
-                        >
-                          Employee (Staff)
-                        </Text>
-                      </Pressable>
-
-                      <Pressable
-                        onPress={() => setEditRole('manager')}
-                        style={[
-                          styles.roleSelectBtn,
-                          {
-                            backgroundColor: editRole === 'manager' ? '#d97706' : colors.inputBg,
-                            borderColor: colors.border,
-                            borderRadius: borderRadius.md,
-                          },
-                        ]}
-                      >
-                        <Shield size={15} color={editRole === 'manager' ? '#FFFFFF' : colors.textSecondary} />
-                        <Text
-                          style={[
-                            typography.caption,
-                            {
-                              color: editRole === 'manager' ? '#FFFFFF' : colors.textPrimary,
-                              fontWeight: '700',
-                            },
-                          ]}
-                        >
-                          Manager (Approver)
-                        </Text>
-                      </Pressable>
-                    </View>
-                  </View>
+                  {/* Role Dropdown Selector */}
+                  <DropdownSelect
+                    label="MOBILE APP ROLE PERMISSION"
+                    modalTitle="Select Mobile System Role"
+                    value={editSystemRoleKey}
+                    options={SYSTEM_PERMISSION_ROLE_OPTIONS}
+                    onSelect={handleSelectSystemRole}
+                    preserveCustomValue={false}
+                    leftIcon={<Shield size={16} color={colors.primary} />}
+                  />
 
                   {/* PIN Field */}
                   <View>
@@ -1196,43 +1225,38 @@ export const MobileUsersManagement: React.FC<MobileUsersManagementProps> = ({
                     />
                   </View>
 
-                  {/* Department & Designation */}
+                  {/* Department & Employee Role Dropdowns */}
                   <View style={{ flexDirection: 'row', gap: 8 }}>
                     <View style={{ flex: 1 }}>
-                      <Text style={[typography.caption, { color: colors.textSecondary, marginBottom: 4, fontWeight: '700' }]}>
-                        DEPARTMENT
-                      </Text>
-                      <TextInput
+                      <DropdownSelect
+                        label="DEPARTMENT"
+                        modalTitle="Select Department"
                         value={editDepartment}
-                        onChangeText={setEditDepartment}
-                        style={[
-                          styles.inputBox,
-                          {
-                            backgroundColor: colors.inputBg,
-                            borderColor: colors.inputBorder,
-                            color: colors.textPrimary,
-                            borderRadius: borderRadius.md,
-                          },
-                        ]}
+                        options={departmentOptions}
+                        onSelect={setEditDepartment}
                       />
                     </View>
 
                     <View style={{ flex: 1 }}>
-                      <Text style={[typography.caption, { color: colors.textSecondary, marginBottom: 4, fontWeight: '700' }]}>
-                        DESIGNATION
-                      </Text>
-                      <TextInput
+                      <DropdownSelect
+                        label="EMPLOYEE ROLE / DESIGNATION"
+                        modalTitle="Select Employee Role"
                         value={editDesignation}
-                        onChangeText={setEditDesignation}
-                        style={[
-                          styles.inputBox,
-                          {
-                            backgroundColor: colors.inputBg,
-                            borderColor: colors.inputBorder,
-                            color: colors.textPrimary,
-                            borderRadius: borderRadius.md,
-                          },
-                        ]}
+                        options={EMPLOYEE_ROLE_OPTIONS}
+                        onSelect={(nextDesig) => {
+                          setEditDesignation(nextDesig);
+                          const dl = nextDesig.toLowerCase();
+                          if (dl === 'admin') {
+                            setEditRole('manager');
+                            setEditSystemRoleKey('admin');
+                          } else if (dl === 'manager') {
+                            setEditRole('manager');
+                            setEditSystemRoleKey('manager');
+                          } else if (dl === 'department approver') {
+                            setEditRole('employee');
+                            setEditSystemRoleKey('approver');
+                          }
+                        }}
                       />
                     </View>
                   </View>

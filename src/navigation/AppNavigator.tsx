@@ -6,14 +6,26 @@ import { useAuthStore } from '../store/useAuthStore';
 import { AuthNavigator } from './AuthNavigator';
 import { MainTabNavigator } from './MainTabNavigator';
 import { SplashScreen } from '../components/SplashScreen';
+import { VersionLockScreen } from '../components/VersionLockScreen';
 
 export const AppNavigator: React.FC = () => {
-  const { isAuthenticated, isLoading, initialize, currentOrgName } = useAuthStore(
+  const {
+    isAuthenticated,
+    isLoading,
+    initialize,
+    currentOrgName,
+    isVersionLocked,
+    versionLockInfo,
+    recheckVersionGate,
+  } = useAuthStore(
     useShallow((s) => ({
       isAuthenticated: s.isAuthenticated,
       isLoading: s.isLoading,
       initialize: s.initialize,
       currentOrgName: s.currentOrgName,
+      isVersionLocked: s.isVersionLocked,
+      versionLockInfo: s.versionLockInfo,
+      recheckVersionGate: s.recheckVersionGate,
     }))
   );
   const [splashFinished, setSplashFinished] = useState(false);
@@ -28,9 +40,13 @@ export const AppNavigator: React.FC = () => {
 
   return (
     <View style={styles.root}>
-      <NavigationContainer>
-        {isAuthenticated ? <MainTabNavigator /> : <AuthNavigator />}
-      </NavigationContainer>
+      {isVersionLocked && versionLockInfo ? (
+        <VersionLockScreen updateInfo={versionLockInfo} onRecheck={recheckVersionGate} />
+      ) : (
+        <NavigationContainer>
+          {isAuthenticated ? <MainTabNavigator /> : <AuthNavigator />}
+        </NavigationContainer>
+      )}
 
       {!splashFinished && (
         <SplashScreen

@@ -79,11 +79,11 @@ export const CustomButton: React.FC<CustomButtonProps> = React.memo(({
 
   const getTextColor = () => {
     if (disabled) return colors.textTertiary;
-    if (isPrimary) return colors.textInverse;
+    if (isPrimary) return '#FFFFFF';
     if (isDanger) return '#FFFFFF';
     if (isOutline || isGhost) return colors.brandPrimary;
     if (isSecondary) return colors.textPrimary;
-    return colors.textInverse;
+    return '#FFFFFF';
   };
 
   const buttonContent = (
@@ -122,13 +122,14 @@ export const CustomButton: React.FC<CustomButtonProps> = React.memo(({
         <LinearGradient
           colors={
             isDark
-              ? [colors.brandPrimaryDark, colors.brandPrimary]
-              : [colors.brandPrimary, colors.brandPrimaryLight]
+              ? ['#2563EB', '#4F46E5']
+              : ['#1D4ED8', '#2563EB']
           }
           start={{ x: 0, y: 0 }}
           end={{ x: 1, y: 1 }}
           style={[
             styles.base,
+            styles.primaryGlow,
             {
               paddingVertical,
               paddingHorizontal,
@@ -188,5 +189,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
+  },
+  primaryGlow: {
+    shadowColor: '#2563EB',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.28,
+    shadowRadius: 12,
+    elevation: 4,
   },
 });

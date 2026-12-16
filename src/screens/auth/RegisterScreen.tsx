@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -20,13 +20,18 @@ import {
   Building,
   BadgeCheck,
   ShieldAlert,
-  Shield,
   UserCheck,
   Fingerprint,
 } from 'lucide-react-native';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import { CustomButton } from '../../components/CustomButton';
+import {
+  DropdownSelect,
+  DropdownOption,
+  EMPLOYEE_ROLE_OPTIONS,
+  SYSTEM_PERMISSION_ROLE_OPTIONS,
+} from '../../components/DropdownSelect';
 import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { triggerHaptic } from '../../utils/haptics';
 import { UserRole } from '../../types';
@@ -57,8 +62,11 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
     currentOrgId,
     currentOrgName,
     lookupTerminalEmployee,
+    departments,
+    loadDepartments,
   } = useAuthStore();
   const [selectedRole, setSelectedRole] = useState<UserRole>('employee');
+  const [systemRoleKey, setSystemRoleKey] = useState<'staff' | 'approver' | 'manager' | 'admin'>('staff');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [terminalEmployee, setTerminalEmployee] = useState<{
@@ -84,9 +92,29 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
       email: '',
       password: '',
       department: 'General',
-      designation: 'Staff Member',
+      designation: 'Staff',
     },
   });
+
+  useEffect(() => {
+    loadDepartments();
+  }, [currentOrgId, loadDepartments]);
+
+  const departmentOptions = useMemo<DropdownOption[]>(() => {
+    const map = new Map<string, string>();
+    map.set('general', 'General');
+    for (const d of departments || []) {
+      const n = String(d?.name || '').trim();
+      if (n) map.set(n.toLowerCase(), n);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => {
+        if (a.toLowerCase() === 'general') return -1;
+        if (b.toLowerCase() === 'general') return 1;
+        return a.localeCompare(b);
+      })
+      .map((name) => ({ label: name, value: name }));
+  }, [departments]);
 
   const watchFingerprintId = useWatch({ control, name: 'fingerprintId' });
 
@@ -241,74 +269,45 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
           </View>
         </View>
 
-        {/* Role Selector Pill */}
+        {/* Role Dropdown Selector */}
         <View style={styles.inputGroup}>
-          <Text style={[typography.subtitle2, { color: colors.textSecondary, marginBottom: 8 }]}>
+          <Text style={[typography.subtitle2, { color: colors.textSecondary, marginBottom: 6 }]}>
             Select Your Role
           </Text>
-          <View style={styles.roleTabs}>
-            <Pressable
-              onPress={() => {
-                triggerHaptic.selection();
-                setSelectedRole('employee');
-              }}
-              style={[
-                styles.roleTab,
-                {
-                  backgroundColor:
-                    selectedRole === 'employee' ? colors.primary : colors.surfaceSubtle,
-                  borderColor: colors.border,
-                  borderRadius: borderRadius.md,
-                },
-              ]}
-            >
-              <UserCheck
-                size={16}
-                color={selectedRole === 'employee' ? '#FFFFFF' : colors.textSecondary}
-              />
-              <Text
-                style={[
-                  typography.subtitle2,
-                  {
-                    color: selectedRole === 'employee' ? '#FFFFFF' : colors.textSecondary,
-                  },
-                ]}
-              >
-                Employee
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() => {
-                triggerHaptic.selection();
+          <DropdownSelect
+            modalTitle="Select Your System Role"
+            value={systemRoleKey}
+            options={SYSTEM_PERMISSION_ROLE_OPTIONS}
+            preserveCustomValue={false}
+            leftIcon={<UserCheck size={17} color={colors.primary} />}
+            onSelect={(nextKey) => {
+              const key = nextKey as 'staff' | 'approver' | 'manager' | 'admin';
+              setSystemRoleKey(key);
+              const curDesig = String(getValues('designation') || '').trim().toLowerCase();
+              const genericRoles = ['staff', 'staff member', 'department approver', 'manager', 'admin', ''];
+              if (key === 'admin') {
                 setSelectedRole('manager');
-              }}
-              style={[
-                styles.roleTab,
-                {
-                  backgroundColor:
-                    selectedRole === 'manager' ? colors.primary : colors.surfaceSubtle,
-                  borderColor: colors.border,
-                  borderRadius: borderRadius.md,
-                },
-              ]}
-            >
-              <Shield
-                size={16}
-                color={selectedRole === 'manager' ? '#FFFFFF' : colors.textSecondary}
-              />
-              <Text
-                style={[
-                  typography.subtitle2,
-                  {
-                    color: selectedRole === 'manager' ? '#FFFFFF' : colors.textSecondary,
-                  },
-                ]}
-              >
-                Manager
-              </Text>
-            </Pressable>
-          </View>
+                if (genericRoles.includes(curDesig)) {
+                  setValue('designation', 'Admin', { shouldValidate: true });
+                }
+              } else if (key === 'manager') {
+                setSelectedRole('manager');
+                if (genericRoles.includes(curDesig)) {
+                  setValue('designation', 'Manager', { shouldValidate: true });
+                }
+              } else if (key === 'approver') {
+                setSelectedRole('employee');
+                if (genericRoles.includes(curDesig)) {
+                  setValue('designation', 'Department Approver', { shouldValidate: true });
+                }
+              } else {
+                setSelectedRole('employee');
+                if (genericRoles.includes(curDesig)) {
+                  setValue('designation', 'Staff', { shouldValidate: true });
+                }
+              }
+            }}
+          />
         </View>
 
         <View style={styles.form}>
@@ -500,7 +499,7 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             )}
           </View>
 
-          {/* Department */}
+          {/* Department Dropdown */}
           <View style={styles.inputGroup}>
             <Text style={[typography.subtitle2, { color: colors.textSecondary, marginBottom: 6 }]}>
               Department
@@ -508,72 +507,51 @@ export const RegisterScreen: React.FC<{ navigation: any }> = ({ navigation }) =>
             <Controller
               control={control}
               name="department"
-              render={({ field: { onChange, onBlur, value } }) => (
-                <View
-                  style={[
-                    styles.inputContainer,
-                    {
-                      backgroundColor: colors.inputBg,
-                      borderColor: errors.department ? colors.danger : colors.inputBorder,
-                      borderRadius: borderRadius.md,
-                    },
-                  ]}
-                >
-                  <Building size={18} color={colors.textTertiary} />
-                  <TextInput
-                    value={value}
-                    onChangeText={onChange}
-                    onBlur={onBlur}
-                    placeholder="Engineering / Design / Sales"
-                    placeholderTextColor={colors.textTertiary}
-                    style={[styles.textInput, { color: colors.textPrimary }]}
-                  />
-                </View>
+              render={({ field: { onChange, value } }) => (
+                <DropdownSelect
+                  modalTitle="Select Department"
+                  value={value}
+                  options={departmentOptions}
+                  onSelect={onChange}
+                  leftIcon={<Building size={18} color={colors.textTertiary} />}
+                  error={errors.department?.message}
+                />
               )}
             />
-            {errors.department && (
-              <Text style={[typography.caption, { color: colors.danger, marginTop: 4 }]}>
-                {errors.department.message}
-              </Text>
-            )}
           </View>
 
-          {/* Designation */}
+          {/* Employee Role / Designation Dropdown */}
           <View style={styles.inputGroup}>
             <Text style={[typography.subtitle2, { color: colors.textSecondary, marginBottom: 6 }]}>
-              Designation / Job Title
+              Employee Role / Designation
             </Text>
             <Controller
               control={control}
               name="designation"
-              render={({ field: { onChange, onBlur, value } }) => (
-                <View
-                  style={[
-                    styles.inputContainer,
-                    {
-                      backgroundColor: colors.inputBg,
-                      borderColor: errors.designation ? colors.danger : colors.inputBorder,
-                      borderRadius: borderRadius.md,
-                    },
-                  ]}
-                >
-                  <BadgeCheck size={18} color={colors.textTertiary} />
-                  <TextInput
-                    value={value}
-                    onChangeText={onChange}
-                    onBlur={onBlur}
-                    placeholder="Senior Mobile Architect"
-                    placeholderTextColor={colors.textTertiary}
-                    style={[styles.textInput, { color: colors.textPrimary }]}
-                  />
-                </View>
+              render={({ field: { onChange, value } }) => (
+                <DropdownSelect
+                  modalTitle="Select Employee Role"
+                  value={value}
+                  options={EMPLOYEE_ROLE_OPTIONS}
+                  onSelect={(nextVal) => {
+                    onChange(nextVal);
+                    const dl = nextVal.toLowerCase();
+                    if (dl === 'admin') {
+                      setSelectedRole('manager');
+                      setSystemRoleKey('admin');
+                    } else if (dl === 'manager') {
+                      setSelectedRole('manager');
+                      setSystemRoleKey('manager');
+                    } else if (dl === 'department approver') {
+                      setSelectedRole('employee');
+                      setSystemRoleKey('approver');
+                    }
+                  }}
+                  leftIcon={<BadgeCheck size={18} color={colors.textTertiary} />}
+                  error={errors.designation?.message}
+                />
               )}
             />
-            {errors.designation && (
-              <Text style={[typography.caption, { color: colors.danger, marginTop: 4 }]}>
-                {errors.designation.message}
-              </Text>
-            )}
           </View>
 
           <CustomButton
@@ -605,7 +583,10 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    paddingHorizontal: 24,
+    paddingHorizontal: 18,
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
   },
   header: {
     marginBottom: 20,

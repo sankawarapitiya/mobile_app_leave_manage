@@ -24,12 +24,17 @@ import {
   ChevronDown,
   User,
   Building,
+  Sun,
+  Moon,
+  Sparkles,
 } from 'lucide-react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import { CustomButton } from '../../components/CustomButton';
 import { LoadingSpinner } from '../../components/LoadingSpinner';
 import { triggerHaptic } from '../../utils/haptics';
+import { useResponsiveLayout } from '../../utils/responsive';
 import { OrganizationInfo } from '../../types';
 
 const portalSchema = z.object({
@@ -42,7 +47,8 @@ type PortalFormData = z.infer<typeof portalSchema>;
 
 export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
-  const { colors, typography, borderRadius, elevation } = useTheme();
+  const { colors, typography, borderRadius, elevation, isDark, toggleTheme } = useTheme();
+  const { isCompact, horizontalPadding } = useResponsiveLayout();
   const {
     login,
     error,
@@ -138,53 +144,95 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
         contentContainerStyle={[
           styles.scrollContent,
           {
-            paddingTop: insets.top + 16,
-            paddingBottom: insets.bottom + 24,
+            paddingTop: Math.max(insets.top, 8) + 8,
+            paddingBottom: insets.bottom + 28,
+            paddingHorizontal: horizontalPadding,
           },
         ]}
+        showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Portal Brand Header */}
-        <View style={styles.portalHeader}>
-          <View
+        <View style={styles.innerMaxContainer}>
+          {/* Attractive Gradient Hero Banner */}
+          <LinearGradient
+            colors={
+              isDark
+                ? ['#0F172A', '#1E3A8A', '#2563EB']
+                : ['#1E3A8A', '#1D4ED8', '#0284C7']
+            }
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
             style={[
-              styles.portalBadgeWrap,
+              styles.heroCard,
               {
-                backgroundColor: colors.primary,
                 borderRadius: borderRadius.xl,
+                padding: isCompact ? 18 : 22,
               },
             ]}
           >
-            <View style={styles.badgeIconsRow}>
-              <Building2 size={24} color="#FFFFFF" />
-              <Fingerprint size={24} color="#FFFFFF" />
+            {/* Decorative Soft Glow Circles */}
+            <View style={styles.heroGlowTopRight} pointerEvents="none" />
+            <View style={styles.heroGlowBottomLeft} pointerEvents="none" />
+
+            <View style={styles.heroTopActions}>
+              <View style={styles.cloudHeroPill}>
+                <View style={styles.livePulseDot} />
+                <Text style={styles.cloudHeroText}>Live Cloud Sync</Text>
+              </View>
+
+              <Pressable
+                onPress={() => {
+                  triggerHaptic.selection();
+                  toggleTheme();
+                }}
+                style={styles.heroThemeBtn}
+                accessibilityLabel="Switch color theme"
+              >
+                {isDark ? <Sun size={15} color="#FDE68A" /> : <Moon size={15} color="#FFFFFF" />}
+              </Pressable>
             </View>
-          </View>
 
-          <Text style={[typography.h1, { color: colors.textPrimary, marginTop: 14, textAlign: 'center' }]}>
-            Attendance Access Portal
-          </Text>
-          <Text style={[typography.body2, { color: colors.textSecondary, marginTop: 4, textAlign: 'center', paddingHorizontal: 16 }]}>
-            Enter organization details to access real-time biometric attendance and leave management
-          </Text>
+            <View style={styles.portalHeader}>
+              <View style={styles.glassBadgeWrap}>
+                <Building2 size={22} color="#FFFFFF" />
+                <View style={styles.glassIconDivider} />
+                <Fingerprint size={22} color="#93C5FD" />
+              </View>
 
-          {/* Cloud Backend Live Tag */}
-          <View
-            style={[
-              styles.cloudTag,
-              {
-                backgroundColor: colors.card,
-                borderColor: colors.border,
-                borderRadius: borderRadius.full,
-              },
-            ]}
-          >
-            <View style={[styles.liveDot, { backgroundColor: colors.success }]} />
-            <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 11 }]}>
-              Cloud Firestore: <Text style={{ color: colors.primary, fontWeight: '700' }}>officeattendancesystem-ddae3</Text>
-            </Text>
-          </View>
-        </View>
+              <Text
+                style={[
+                  typography.h1,
+                  {
+                    color: '#FFFFFF',
+                    marginTop: 12,
+                    textAlign: 'center',
+                    fontSize: isCompact ? 21 : 24,
+                  },
+                ]}
+              >
+                Attendance & Leave
+              </Text>
+              <Text
+                style={[
+                  typography.body2,
+                  {
+                    color: 'rgba(255, 255, 255, 0.84)',
+                    marginTop: 4,
+                    textAlign: 'center',
+                    fontSize: isCompact ? 12 : 13,
+                    lineHeight: 18,
+                  },
+                ]}
+              >
+                Real-time SpeedFace biometric punches & 2-stage leave approvals
+              </Text>
+
+              <View style={styles.projectBadge}>
+                <Sparkles size={11} color="#93C5FD" />
+                <Text style={styles.projectBadgeText}>officeattendancesystem-ddae3</Text>
+              </View>
+            </View>
+          </LinearGradient>
 
         {/* Global Error Notice */}
         {error ? (
@@ -650,6 +698,7 @@ export const LoginScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
             </Text>
           </Pressable>
         </View>
+        </View>
       </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -661,35 +710,109 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     flexGrow: 1,
-    paddingHorizontal: 18,
   },
-  portalHeader: {
-    alignItems: 'center',
-    marginBottom: 18,
+  innerMaxContainer: {
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
   },
-  portalBadgeWrap: {
-    padding: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
+  heroCard: {
+    marginBottom: 16,
+    overflow: 'hidden',
+    position: 'relative',
+    shadowColor: '#1D4ED8',
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.25,
+    shadowRadius: 18,
+    elevation: 6,
   },
-  badgeIconsRow: {
+  heroGlowTopRight: {
+    position: 'absolute',
+    width: 150,
+    height: 150,
+    borderRadius: 75,
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    top: -45,
+    right: -35,
+  },
+  heroGlowBottomLeft: {
+    position: 'absolute',
+    width: 120,
+    height: 120,
+    borderRadius: 60,
+    backgroundColor: 'rgba(56, 189, 248, 0.16)',
+    bottom: -40,
+    left: -30,
+  },
+  heroTopActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    justifyContent: 'space-between',
+    marginBottom: 8,
   },
-  cloudTag: {
+  cloudHeroPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: 12,
+    backgroundColor: 'rgba(15, 23, 42, 0.28)',
+    paddingHorizontal: 10,
     paddingVertical: 4,
+    borderRadius: 999,
     borderWidth: 1,
-    marginTop: 10,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
   },
-  liveDot: {
+  livePulseDot: {
     width: 7,
     height: 7,
     borderRadius: 3.5,
+    backgroundColor: '#34D399',
+  },
+  cloudHeroText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  heroThemeBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  portalHeader: {
+    alignItems: 'center',
+  },
+  glassBadgeWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255, 255, 255, 0.15)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.25)',
+  },
+  glassIconDivider: {
+    width: 1,
+    height: 18,
+    backgroundColor: 'rgba(255, 255, 255, 0.3)',
+  },
+  projectBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: 'rgba(15, 23, 42, 0.24)',
+  },
+  projectBadgeText: {
+    color: '#E0F2FE',
+    fontSize: 10.5,
+    fontWeight: '600',
   },
   errorBanner: {
     flexDirection: 'row',

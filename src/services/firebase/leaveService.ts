@@ -7,11 +7,18 @@ import {
   onSnapshot,
   runTransaction,
   getDocs,
+  getDoc,
   setDoc,
+  deleteDoc,
   Unsubscribe,
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './config';
 import { DEFAULT_ORG_ID, normalizeOrgId } from './authService';
+import {
+  assertClientIsLatestVersion,
+  isClientOutdatedForDatabase,
+} from '../updateService';
+import { parseApproverIds, parseApproverNames } from '../../utils/userUtils';
 import {
   LeaveRequest,
   LeaveRequestStatus,
@@ -19,6 +26,7 @@ import {
   EmployeeLeaveBalanceItem,
   CloudLeaveCategory,
   CompanyHoliday,
+  DepartmentInfo,
 } from '../../types';
 import {
   MOCK_LEAVE_BALANCES,
@@ -50,6 +58,13 @@ const matchesOrgPartition = (data: Record<string, any> | undefined, targetOrg: s
   return targetOrg === normalizeOrgId(DEFAULT_ORG_ID);
 };
 
+const getStatusStageRank = (status?: string): number => {
+  const st = String(status || '').toLowerCase();
+  if (st === 'approved' || st === 'rejected' || st === 'cancelled') return 2;
+  if (st === 'awaiting_confirmation') return 1;
+  return 0; // pending
+};
+
 const mergeLeaveRequests = (rootList: LeaveRequest[], orgList: LeaveRequest[]): LeaveRequest[] => {
   const map = new Map<string, LeaveRequest>();
   [...rootList, ...orgList].forEach((req) => {
@@ -64,15 +79,13 @@ const mergeLeaveRequests = (rootList: LeaveRequest[], orgList: LeaveRequest[]): 
       return;
     }
 
-    const existingStatus = String(existing.status || '').toLowerCase();
-    const incomingStatus = String(req.status || '').toLowerCase();
-    const existingPending = existingStatus === 'pending';
-    const incomingPending = incomingStatus === 'pending';
+    const existingRank = getStatusStageRank(existing.status);
+    const incomingRank = getStatusStageRank(req.status);
 
-    if (existingPending && !incomingPending) {
+    if (incomingRank > existingRank) {
       map.set(key, req);
-    } else if (!existingPending && incomingPending) {
-      // Keep decisive status
+    } else if (incomingRank < existingRank) {
+      // Keep higher completed stage rank so stale root docs never resurrect completed requests
     } else {
       const existingTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
       const incomingTime = new Date(req.updatedAt || req.createdAt || 0).getTime();
@@ -351,9 +364,11 @@ export function normalizeLeaveRequest(data: any, fallbackId?: string): LeaveRequ
   ).replace(/^emp_/, '').trim();
 
   const rawStatus = String(data.status || data.status_upper || 'pending').toLowerCase();
-  const validStatus: LeaveRequestStatus = (['approved', 'rejected', 'cancelled', 'pending'].includes(rawStatus)
-    ? rawStatus
-    : 'pending') as LeaveRequestStatus;
+  const validStatus: LeaveRequestStatus = (
+    ['approved', 'awaiting_confirmation', 'rejected', 'cancelled', 'pending'].includes(rawStatus)
+      ? rawStatus
+      : 'pending'
+  ) as LeaveRequestStatus;
 
   const rawTypeName = String(data.leaveTypeName || data.leave_type_name || data.leaveType || data.leave_type || '').trim();
   const rawTypeCode = String(data.leaveTypeCode || data.leave_type_code || data.code || '').trim().toUpperCase();
@@ -379,7 +394,14 @@ export function normalizeLeaveRequest(data: any, fallbackId?: string): LeaveRequ
   const totalDays = Number(data.totalDays ?? data.daysRequested ?? data.days_requested ?? data.days ?? 1) || 1;
   const numIdMatch = String(data.numericId || data.requestId || fallbackId || data.id || '').match(/\d+/);
   const numericId = numIdMatch ? parseInt(numIdMatch[0], 10) : undefined;
-  const finalId = String(data.id || fallbackId || (numericId ? `req_${numericId}` : `req_${Date.now()}`));
+  const rawDocId = String(fallbackId || data.cloudDocId || data.id || '').trim();
+  const finalId = rawDocId
+    ? /^\d+$/.test(rawDocId)
+      ? `req_${rawDocId}`
+      : rawDocId
+    : numericId
+    ? `req_${numericId}`
+    : `req_${Date.now()}`;
 
   const displayName = data.employeeName || data.userName || (rawId ? `Employee #${rawId}` : 'Employee');
   const displayTypeName = rawTypeName || (resolvedLeaveType ? resolvedLeaveType.charAt(0).toUpperCase() + resolvedLeaveType.slice(1) + ' Leave' : 'Leave');
@@ -472,6 +494,7 @@ export const leaveService = {
     orgId?: string,
     rawUserId?: string
   ): Unsubscribe => {
+    if (isClientOutdatedForDatabase()) return () => {};
     const rawId = String(rawUserId || userId || '').replace(/^emp_/, '').trim();
     const cleanAuthUid = String(userId || '').trim();
     const targetOrg = normalizeOrgId(orgId);
@@ -523,6 +546,7 @@ export const leaveService = {
     orgId?: string,
     fingerprintId?: string
   ): Unsubscribe => {
+    if (isClientOutdatedForDatabase()) return () => {};
     const primaryId = String(fingerprintId || '').trim();
     const fallbackId = String(userId || '').trim().replace(/^emp_/, '');
     const targetId = primaryId || fallbackId;
@@ -795,7 +819,10 @@ export const leaveService = {
     if (!isFirebaseConfigured || !db) {
       const emit = () => {
         const queue = localRequests
-          .filter((r) => String(r.status || r.status_upper || '').toLowerCase() === 'pending')
+          .filter((r) => {
+            const st = String(r.status || r.status_upper || '').toLowerCase();
+            return st === 'pending' || st === 'awaiting_confirmation';
+          })
           .map((r) => {
             const conflict = leaveService.checkTeamConflict(r, localRequests);
             return {
@@ -818,7 +845,10 @@ export const leaveService = {
       () => true,
       (merged) => {
         const queue = merged
-          .filter((r) => String(r.status || '').toLowerCase() === 'pending')
+          .filter((r) => {
+            const st = String(r.status || '').toLowerCase();
+            return st === 'pending' || st === 'awaiting_confirmation';
+          })
           .map((r) => {
             const conflict = leaveService.checkTeamConflict(r, merged);
             return {
@@ -914,12 +944,373 @@ export const leaveService = {
   },
 
   /**
-   * Subscribe to Organization Employees directly from Cloud Firestore
+   * Subscribe to ALL Organization Leave Requests (Active Pipeline + Previous History)
+   */
+  subscribeToAllOrgLeaveRequests: (
+    orgId: string | undefined,
+    onData: (requests: LeaveRequest[]) => void
+  ): Unsubscribe => {
+    if (isClientOutdatedForDatabase()) return () => {};
+    const targetOrg = normalizeOrgId(orgId);
+    if (!isFirebaseConfigured || !db) {
+      const emit = () => onData([...localRequests]);
+      emit();
+      listeners.add(emit);
+      return () => listeners.delete(emit);
+    }
+
+    return subscribePartitionLeaveRequests(
+      db,
+      targetOrg,
+      () => true,
+      (merged) => {
+        const enriched = merged
+          .map((r) => {
+            const conflict = leaveService.checkTeamConflict(r, merged);
+            return {
+              ...r,
+              hasConflict: conflict.hasConflict,
+              conflictingUsers: conflict.conflictingUsers,
+            };
+          })
+          .sort((a, b) => String(b.createdAt || b.startDate || '').localeCompare(String(a.createdAt || a.startDate || '')));
+        onData(enriched);
+      },
+      'subscribeToAllOrgLeaveRequests'
+    );
+  },
+
+  /**
+   * Subscribe to Organization RBAC Policy Matrix (with guaranteed mobile_app_users/_rbac_policy fallback)
+   */
+  subscribeToRbacPolicy: (
+    orgId: string | undefined,
+    onData: (rawPolicy: any) => void
+  ): Unsubscribe => {
+    const targetOrg = normalizeOrgId(orgId);
+    const firestore = db;
+    if (!isFirebaseConfigured || !firestore) {
+      onData(null);
+      return () => {};
+    }
+    const mobRef = doc(firestore, 'organizations', targetOrg, 'mobile_app_users', '_rbac_policy');
+    return onSnapshot(
+      mobRef,
+      async (snap) => {
+        if (snap.exists()) {
+          onData(snap.data());
+          return;
+        }
+        try {
+          const orgSnap = await getDoc(doc(firestore, 'organizations', targetOrg));
+          if (orgSnap.exists() && orgSnap.data()?.rbacPolicy) {
+            onData(orgSnap.data().rbacPolicy);
+            return;
+          }
+        } catch {}
+        onData(null);
+      },
+      () => {
+        onData(null);
+      }
+    );
+  },
+
+  /**
+   * Subscribe to Organization Departments & 2-Stage Approvers Directory
+   * Merges mobile_app_users/_departments_directory + organizations/{orgId}.departmentsDirectory + distinct employee departments
+   */
+  subscribeToDepartments: (
+    orgId: string | undefined,
+    onData: (departments: DepartmentInfo[]) => void
+  ): Unsubscribe => {
+    if (isClientOutdatedForDatabase()) return () => {};
+    const targetOrg = normalizeOrgId(orgId);
+    const firestore = db;
+    if (!isFirebaseConfigured || !firestore) {
+      onData([
+        {
+          id: 'dept_general',
+          name: 'General',
+          code: 'GEN',
+          color: '#2563eb',
+          orgId: targetOrg,
+        },
+      ]);
+      return () => {};
+    }
+
+    const normalizeRawDept = (d: any, idx: number): DepartmentInfo => {
+      const a1Ids = parseApproverIds(d.approver1Ids || d.approver_1_ids || d.approver1Id || d.approver_1_id);
+      const a1Names = parseApproverNames(d.approver1Names || d.approver_1_names || d.approver1Name || d.approver_1_name);
+      const a2Ids = parseApproverIds(d.approver2Ids || d.approver_2_ids || d.approver2Id || d.approver_2_id);
+      const a2Names = parseApproverNames(d.approver2Names || d.approver_2_names || d.approver2Name || d.approver_2_name);
+      const cleanName = String(d.name || 'General').trim() || 'General';
+      return {
+        id: d.id || `dept_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_') || idx}`,
+        name: cleanName,
+        code: d.code || cleanName.slice(0, 6).toUpperCase(),
+        description: d.description || '',
+        color: d.color || '#2563eb',
+        approver1Id: a1Ids.join(','),
+        approver1Name: a1Names.join(', '),
+        approver1Ids: a1Ids,
+        approver1Names: a1Names,
+        approver2Id: a2Ids.join(','),
+        approver2Name: a2Names.join(', '),
+        approver2Ids: a2Ids,
+        approver2Names: a2Names,
+        employeeCount: Number(d.employeeCount ?? d.employee_count ?? 0),
+        orgId: targetOrg,
+        updatedAt: d.updatedAt,
+      };
+    };
+
+    let mobDirList: DepartmentInfo[] = [];
+    let orgDocDirList: DepartmentInfo[] = [];
+    let empDerivedNames = new Map<string, number>();
+
+    const emitMerged = () => {
+      const merged = new Map<string, DepartmentInfo>();
+      // Seed from root org doc first, then overwrite with latest _departments_directory
+      for (const item of orgDocDirList) {
+        merged.set(item.name.toLowerCase(), item);
+      }
+      for (const item of mobDirList) {
+        merged.set(item.name.toLowerCase(), item);
+      }
+      // Also include any distinct department assigned on employees so no department is ever missing
+      empDerivedNames.forEach((cnt, deptName) => {
+        const key = deptName.toLowerCase();
+        if (!merged.has(key)) {
+          merged.set(key, {
+            id: `dept_${key.replace(/[^a-z0-9]+/g, '_')}`,
+            name: deptName,
+            code: deptName.slice(0, 6).toUpperCase(),
+            color: '#2563eb',
+            employeeCount: cnt,
+            orgId: targetOrg,
+          });
+        }
+      });
+      if (merged.size === 0) {
+        merged.set('general', {
+          id: 'dept_general',
+          name: 'General',
+          code: 'GEN',
+          color: '#2563eb',
+          orgId: targetOrg,
+        });
+      }
+      const finalDepts = Array.from(merged.values()).sort((a, b) => a.name.localeCompare(b.name));
+      onData(finalDepts);
+    };
+
+    const mobDirRef = doc(firestore, 'organizations', targetOrg, 'mobile_app_users', '_departments_directory');
+    const orgDocRef = doc(firestore, 'organizations', targetOrg);
+
+    const unsubMobDir = onSnapshot(
+      mobDirRef,
+      (snap) => {
+        if (snap.exists() && Array.isArray(snap.data()?.departments)) {
+          mobDirList = (snap.data().departments as any[]).map(normalizeRawDept);
+        } else {
+          mobDirList = [];
+        }
+        emitMerged();
+      },
+      () => {
+        emitMerged();
+      }
+    );
+
+    const unsubOrgDoc = onSnapshot(
+      orgDocRef,
+      (snap) => {
+        if (snap.exists() && Array.isArray(snap.data()?.departmentsDirectory)) {
+          orgDocDirList = (snap.data().departmentsDirectory as any[]).map(normalizeRawDept);
+        }
+        emitMerged();
+      },
+      () => {
+        emitMerged();
+      }
+    );
+
+    // One-time scan of employees to ensure any employee-assigned department is also represented
+    getDocs(query(collection(firestore, 'organizations', targetOrg, 'employees'), limit(1000)))
+      .then((empSnap) => {
+        const counts = new Map<string, number>();
+        empSnap.forEach((eDoc) => {
+          const dn = String(eDoc.data()?.department || 'General').trim() || 'General';
+          counts.set(dn, (counts.get(dn) || 0) + 1);
+        });
+        empDerivedNames = counts;
+        emitMerged();
+      })
+      .catch(() => {});
+
+    return () => {
+      unsubMobDir();
+      unsubOrgDoc();
+    };
+  },
+
+  /**
+   * Create or Update a Department & its 2-Stage Leave Approvers in Cloud Firestore
+   */
+  saveDepartment: async (
+    dept: Partial<DepartmentInfo> & { name: string },
+    orgId?: string
+  ): Promise<DepartmentInfo> => {
+    const targetOrg = normalizeOrgId(orgId || dept.orgId);
+    const cleanName = String(dept.name || '').trim();
+    if (!cleanName) throw new Error('Department name is required.');
+    const firestore = db;
+    if (!isFirebaseConfigured || !firestore) {
+      throw new Error('Cloud Firestore is not connected.');
+    }
+
+    const mobDirRef = doc(firestore, 'organizations', targetOrg, 'mobile_app_users', '_departments_directory');
+    let existingList: DepartmentInfo[] = [];
+    try {
+      const mobSnap = await getDoc(mobDirRef);
+      if (mobSnap.exists() && Array.isArray(mobSnap.data()?.departments)) {
+        existingList = [...mobSnap.data().departments];
+      } else {
+        const orgSnap = await getDoc(doc(firestore, 'organizations', targetOrg));
+        if (orgSnap.exists() && Array.isArray(orgSnap.data()?.departmentsDirectory)) {
+          existingList = [...orgSnap.data().departmentsDirectory];
+        }
+      }
+    } catch {}
+
+    const existingIdx = existingList.findIndex(
+      (d) =>
+        (dept.id && String(d.id) === String(dept.id)) ||
+        String(d.name || '').trim().toLowerCase() === cleanName.toLowerCase()
+    );
+
+    const a1Ids = parseApproverIds(dept.approver1Ids ?? dept.approver1Id);
+    const a1Names = parseApproverNames(dept.approver1Names ?? dept.approver1Name);
+    const a2Ids = parseApproverIds(dept.approver2Ids ?? dept.approver2Id);
+    const a2Names = parseApproverNames(dept.approver2Names ?? dept.approver2Name);
+
+    const savedItem: DepartmentInfo = {
+      id:
+        dept.id ||
+        (existingIdx >= 0 ? existingList[existingIdx].id : `dept_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`),
+      name: cleanName,
+      code: String(dept.code || cleanName.slice(0, 6)).trim().toUpperCase(),
+      description: dept.description || '',
+      color: dept.color || '#2563eb',
+      approver1Id: a1Ids.join(','),
+      approver1Name: a1Names.join(', '),
+      approver1Ids: a1Ids,
+      approver1Names: a1Names,
+      approver2Id: a2Ids.join(','),
+      approver2Name: a2Names.join(', '),
+      approver2Ids: a2Ids,
+      approver2Names: a2Names,
+      employeeCount: existingIdx >= 0 ? existingList[existingIdx].employeeCount || 0 : 0,
+      orgId: targetOrg,
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (existingIdx >= 0) {
+      existingList[existingIdx] = savedItem;
+    } else {
+      existingList.push(savedItem);
+    }
+
+    const dirPayload = cleanFirestorePayload({
+      orgId: targetOrg,
+      departments: existingList,
+      updatedAt: new Date().toISOString(),
+    });
+
+    await setDoc(mobDirRef, dirPayload, { merge: true });
+
+    // Best-effort mirror to settings/departments_directory & departments/{docId}
+    setDoc(doc(firestore, 'organizations', targetOrg, 'settings', 'departments_directory'), dirPayload, {
+      merge: true,
+    }).catch(() => {});
+    const docId = String(savedItem.id).startsWith('dept_') ? String(savedItem.id) : `dept_${savedItem.id}`;
+    setDoc(doc(firestore, 'organizations', targetOrg, 'departments', docId), cleanFirestorePayload(savedItem), {
+      merge: true,
+    }).catch(() => {});
+
+    return savedItem;
+  },
+
+  /**
+   * Delete a Department from Cloud Directory
+   */
+  deleteDepartment: async (deptId: string | number, orgId?: string): Promise<void> => {
+    const targetOrg = normalizeOrgId(orgId);
+    const firestore = db;
+    if (!isFirebaseConfigured || !firestore) return;
+
+    const mobDirRef = doc(firestore, 'organizations', targetOrg, 'mobile_app_users', '_departments_directory');
+    const dirSnap = await getDoc(mobDirRef).catch(() => null);
+    if (dirSnap && dirSnap.exists() && Array.isArray(dirSnap.data()?.departments)) {
+      const updated = (dirSnap.data().departments as DepartmentInfo[]).filter(
+        (d) => String(d.id) !== String(deptId)
+      );
+      const payload = cleanFirestorePayload({
+        orgId: targetOrg,
+        departments: updated,
+        updatedAt: new Date().toISOString(),
+      });
+      await setDoc(mobDirRef, payload, { merge: true });
+      setDoc(doc(firestore, 'organizations', targetOrg, 'settings', 'departments_directory'), payload, {
+        merge: true,
+      }).catch(() => {});
+    }
+    const docId = String(deptId).startsWith('dept_') ? String(deptId) : `dept_${deptId}`;
+    deleteDoc(doc(firestore, 'organizations', targetOrg, 'departments', docId)).catch(() => {});
+  },
+
+  /**
+   * Assign Employees to a Department in Cloud Firestore (mobile_app_users + departments_directory)
+   */
+  assignEmployeesToDepartment: async (
+    departmentName: string,
+    userIds: string[],
+    orgId?: string
+  ): Promise<void> => {
+    const targetOrg = normalizeOrgId(orgId);
+    const cleanDept = String(departmentName || '').trim();
+    if (!cleanDept || !Array.isArray(userIds) || userIds.length === 0) return;
+    const firestore = db;
+    if (!isFirebaseConfigured || !firestore) return;
+
+    await Promise.all(
+      userIds.map(async (rawId) => {
+        const uid = String(rawId).replace(/^emp_/, '').trim();
+        if (!uid) return;
+        await setDoc(
+          doc(firestore, 'organizations', targetOrg, 'mobile_app_users', uid),
+          { department: cleanDept, updatedAt: new Date().toISOString() },
+          { merge: true }
+        ).catch(() => {});
+        await setDoc(
+          doc(firestore, 'organizations', targetOrg, 'employees', uid),
+          { department: cleanDept, syncedAt: new Date().toISOString() },
+          { merge: true }
+        ).catch(() => {});
+      })
+    );
+  },
+
+  /**
+   * Subscribe to Organization Employees directly from Cloud Firestore (merging mobile_app_users department overrides)
    */
   subscribeToOrganizationEmployees: (
     orgId: string,
     onData: (employees: any[]) => void
   ): Unsubscribe => {
+    if (isClientOutdatedForDatabase()) return () => {};
     if (!isFirebaseConfigured || !db) {
       onData(MOCK_USERS);
       return () => {};
@@ -927,24 +1318,59 @@ export const leaveService = {
 
     try {
       const targetOrg = normalizeOrgId(orgId);
-      const q = query(
-        collection(db, 'organizations', targetOrg, 'employees'),
-        limit(1000)
-      );
-      return onSnapshot(
-        q,
+      const empQ = query(collection(db, 'organizations', targetOrg, 'employees'), limit(1000));
+      const mobQ = query(collection(db, 'organizations', targetOrg, 'mobile_app_users'), limit(1000));
+
+      let empList: any[] = [];
+      const mobDeptMap = new Map<string, string>();
+
+      const emitMerged = () => {
+        const merged = empList.map((e) => {
+          const uid = String(e.rawUserId || e.userId || e.id || '').trim();
+          const overrideDept = mobDeptMap.get(uid) || mobDeptMap.get(String(e.id || ''));
+          return overrideDept ? { ...e, department: overrideDept } : e;
+        });
+        onData(merged);
+      };
+
+      const unsubEmp = onSnapshot(
+        empQ,
         (snapshot) => {
           const list: any[] = [];
           snapshot.forEach((docSnap) => {
+            if (docSnap.id.startsWith('_')) return;
             list.push({ id: docSnap.id, ...docSnap.data() });
           });
-          onData(list);
+          empList = list;
+          emitMerged();
         },
         (error) => {
           console.warn('[Firestore] subscribeToOrganizationEmployees error:', error);
           onData([]);
         }
       );
+
+      const unsubMob = onSnapshot(
+        mobQ,
+        (snapshot) => {
+          mobDeptMap.clear();
+          snapshot.forEach((docSnap) => {
+            if (docSnap.id.startsWith('_')) return;
+            const d = docSnap.data();
+            if (d?.department) {
+              mobDeptMap.set(docSnap.id, String(d.department).trim());
+              if (d.rawUserId) mobDeptMap.set(String(d.rawUserId).trim(), String(d.department).trim());
+            }
+          });
+          if (empList.length > 0) emitMerged();
+        },
+        () => {}
+      );
+
+      return () => {
+        unsubEmp();
+        unsubMob();
+      };
     } catch {
       onData([]);
       return () => {};
@@ -1001,6 +1427,16 @@ export const leaveService = {
   applyForLeave: async (
     reqData: Omit<LeaveRequest, 'id' | 'createdAt' | 'status'>
   ): Promise<string> => {
+    await assertClientIsLatestVersion(reqData.organizationId);
+    const now = new Date();
+    const todayLocal = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const startStr = String(reqData.startDate || '').slice(0, 10);
+    if (startStr && startStr < todayLocal) {
+      throw new Error(
+        'Previous/past leave applications are not allowed in the mobile app. Please submit past leaves through the Attendance System web app.'
+      );
+    }
+
     const numericId = Math.floor(Date.now() / 1000);
     const rawId = String(reqData.fingerprintId || reqData.rawUserId || reqData.userId || '').replace(/^emp_/, '').trim();
     const targetOrg = (reqData.organizationId || DEFAULT_ORG_ID).trim().toUpperCase();
@@ -1195,11 +1631,22 @@ export const leaveService = {
     try {
       await runTransaction(firestore, async (transaction) => {
         const requestedOrg = normalizeOrgId(orgId);
-        const orgRef = doc(firestore, 'organizations', requestedOrg, 'leave_requests', requestId);
-        const rootDocRef = doc(firestore, 'leave_requests', requestId);
+        const rawReqId = String(requestId || '').trim();
+        const canonicalDocId = /^\d+$/.test(rawReqId) ? `req_${rawReqId}` : rawReqId;
 
-        const orgSnap = await transaction.get(orgRef);
-        const rootSnap = await transaction.get(rootDocRef);
+        let orgRef = doc(firestore, 'organizations', requestedOrg, 'leave_requests', canonicalDocId);
+        let rootDocRef = doc(firestore, 'leave_requests', canonicalDocId);
+
+        let orgSnap = await transaction.get(orgRef);
+        let rootSnap = await transaction.get(rootDocRef);
+
+        if (!orgSnap.exists() && !rootSnap.exists() && canonicalDocId !== rawReqId && rawReqId) {
+          orgRef = doc(firestore, 'organizations', requestedOrg, 'leave_requests', rawReqId);
+          rootDocRef = doc(firestore, 'leave_requests', rawReqId);
+          orgSnap = await transaction.get(orgRef);
+          rootSnap = await transaction.get(rootDocRef);
+        }
+
         const reqData: any = orgSnap.exists()
           ? orgSnap.data()
           : rootSnap.exists()
@@ -1273,23 +1720,26 @@ export const leaveService = {
   },
 
   /**
-   * Manager Atomic Review (Approve or Reject)
+   * 2-Stage Atomic Leave Review (Stage 1 Approval -> Stage 2 Final Confirmation / Rejection)
    */
   reviewLeaveRequest: async (
     requestId: string,
     managerId: string,
     managerName: string,
-    decision: 'approved' | 'rejected',
+    decision: 'approved' | 'confirmed' | 'rejected',
     comment: string = '',
     orgId?: string
-  ): Promise<void> => {
+  ): Promise<LeaveRequestStatus> => {
+    await assertClientIsLatestVersion(orgId);
     const firestore = db;
     if (!isFirebaseConfigured || !firestore) {
       await new Promise((res) => setTimeout(res, 400));
       const target = localRequests.find((r) => r.id === requestId);
       if (!target) throw new Error('Request not found');
 
-      target.status = decision;
+      const finalLocalStatus: LeaveRequestStatus =
+        decision === 'confirmed' ? 'approved' : decision;
+      target.status = finalLocalStatus;
       target.managerId = managerId;
       target.managerName = managerName;
       target.managerComment = comment;
@@ -1298,14 +1748,14 @@ export const leaveService = {
       const userBal = localBalances[target.userId];
       if (userBal) {
         if (target.leaveType === 'unpaid') {
-          if (decision === 'approved') {
+          if (finalLocalStatus === 'approved') {
             userBal.unpaid.used += target.totalDays;
           }
         } else {
           const cat = userBal[target.leaveType];
           if (cat) {
             cat.pending = Math.max(0, cat.pending - target.totalDays);
-            if (decision === 'approved') {
+            if (finalLocalStatus === 'approved') {
               cat.used += target.totalDays;
             }
           }
@@ -1314,17 +1764,50 @@ export const leaveService = {
       }
 
       notifyListeners();
-      return;
+      return finalLocalStatus;
     }
 
     try {
-      await runTransaction(firestore, async (transaction) => {
-        const requestedOrg = normalizeOrgId(orgId);
-        const orgDocRef = doc(firestore, 'organizations', requestedOrg, 'leave_requests', requestId);
-        const rootDocRef = doc(firestore, 'leave_requests', requestId);
+      let resolvedNextStatus: LeaveRequestStatus = 'approved';
 
-        const orgSnap = await transaction.get(orgDocRef);
-        const rootSnap = await transaction.get(rootDocRef);
+      // Pre-fetch department config to check if Stage 2 Confirmer exists
+      const requestedOrg = normalizeOrgId(orgId);
+        let cloudDepts: DepartmentInfo[] = [];
+        try {
+          const mobDirSnap = await getDoc(
+            doc(firestore, 'organizations', requestedOrg, 'mobile_app_users', '_departments_directory')
+          );
+          if (mobDirSnap.exists() && Array.isArray(mobDirSnap.data()?.departments)) {
+            cloudDepts = mobDirSnap.data().departments;
+          } else {
+            const orgDocSnap = await getDoc(doc(firestore, 'organizations', requestedOrg));
+            if (orgDocSnap.exists() && Array.isArray(orgDocSnap.data()?.departmentsDirectory)) {
+              cloudDepts = orgDocSnap.data().departmentsDirectory;
+            }
+          }
+        } catch {
+          // Fallback if offline
+        }
+
+      await runTransaction(firestore, async (transaction) => {
+        const rawReqId = String(requestId || '').trim();
+        const canonicalDocId = /^\d+$/.test(rawReqId) ? `req_${rawReqId}` : rawReqId;
+
+        let activeDocId = canonicalDocId;
+        let orgDocRef = doc(firestore, 'organizations', requestedOrg, 'leave_requests', canonicalDocId);
+        let rootDocRef = doc(firestore, 'leave_requests', canonicalDocId);
+
+        let orgSnap = await transaction.get(orgDocRef);
+        let rootSnap = await transaction.get(rootDocRef);
+
+        if (!orgSnap.exists() && !rootSnap.exists() && canonicalDocId !== rawReqId && rawReqId) {
+          activeDocId = rawReqId;
+          orgDocRef = doc(firestore, 'organizations', requestedOrg, 'leave_requests', rawReqId);
+          rootDocRef = doc(firestore, 'leave_requests', rawReqId);
+          orgSnap = await transaction.get(orgDocRef);
+          rootSnap = await transaction.get(rootDocRef);
+        }
+
         const reqData: any = orgSnap.exists()
           ? orgSnap.data()
           : rootSnap.exists()
@@ -1334,9 +1817,89 @@ export const leaveService = {
         if (!reqData) throw new Error('Leave request not found.');
 
         const curStatus = String(reqData.status || reqData.status_upper || '').toLowerCase();
-        if (curStatus !== 'pending') {
+        if (curStatus !== 'pending' && curStatus !== 'awaiting_confirmation') {
           throw new Error('This request has already been reviewed.');
         }
+
+        const reqDept = String(reqData.department || reqData.employee_department || 'General').trim();
+        const matchedDept = cloudDepts.find(
+          (d) => String(d.name || '').trim().toLowerCase() === reqDept.toLowerCase()
+        );
+
+        const cleanReviewerId = String(managerId || '').replace(/^emp_/, '').trim();
+        const reqApplicantId = String(
+          reqData.fingerprintId || reqData.rawUserId || reqData.userId || ''
+        )
+          .replace(/^emp_/, '')
+          .trim();
+
+        if (cleanReviewerId && reqApplicantId && cleanReviewerId === reqApplicantId) {
+          throw new Error(
+            'Self-approval restricted: You cannot approve or confirm your own leave request.'
+          );
+        }
+
+        const assignedA1Ids = parseApproverIds(
+          matchedDept?.approver1Ids?.length
+            ? matchedDept.approver1Ids
+            : matchedDept?.approver1Id ||
+                (matchedDept as any)?.approver_1_ids ||
+                (matchedDept as any)?.approver_1_id ||
+                reqData.deptApprover1Id
+        );
+        const assignedA1Name =
+          String(
+            matchedDept?.approver1Name ||
+              (matchedDept as any)?.approver_1_name ||
+              reqData.deptApprover1Name ||
+              ''
+          ).trim() || assignedA1Ids.map((id) => `#${id}`).join(', ');
+
+        const assignedA2Ids = parseApproverIds(
+          matchedDept?.approver2Ids?.length
+            ? matchedDept.approver2Ids
+            : matchedDept?.approver2Id ||
+                (matchedDept as any)?.approver_2_ids ||
+                (matchedDept as any)?.approver_2_id ||
+                reqData.deptApprover2Id
+        );
+        const assignedA2Name =
+          String(
+            matchedDept?.approver2Name ||
+              (matchedDept as any)?.approver_2_name ||
+              reqData.deptApprover2Name ||
+              ''
+          ).trim() || assignedA2Ids.map((id) => `#${id}`).join(', ');
+
+        // Enforce strict assigned-person approval/confirmation (supports 1 or multiple assigned persons)
+        if (curStatus === 'pending' && decision !== 'confirmed' && assignedA1Ids.length > 0) {
+          if (!cleanReviewerId || !assignedA1Ids.includes(cleanReviewerId)) {
+            throw new Error(
+              `Only an assigned Stage 1 Approver (${assignedA1Name}) can approve or reject leave requests for "${reqDept}".`
+            );
+          }
+        }
+        if ((curStatus === 'awaiting_confirmation' || decision === 'confirmed') && assignedA2Ids.length > 0) {
+          if (!cleanReviewerId || !assignedA2Ids.includes(cleanReviewerId)) {
+            throw new Error(
+              `Only an assigned Stage 2 Confirmer (${assignedA2Name}) can confirm or reject leave requests for "${reqDept}".`
+            );
+          }
+        }
+
+        const hasStage2Confirmer = assignedA2Ids.length > 0;
+
+        let nextStatus: LeaveRequestStatus = 'approved';
+        if (decision === 'rejected') {
+          nextStatus = 'rejected';
+        } else if (decision === 'confirmed' || curStatus === 'awaiting_confirmation') {
+          nextStatus = 'approved';
+        } else if (curStatus === 'pending' && hasStage2Confirmer) {
+          nextStatus = 'awaiting_confirmation';
+        } else {
+          nextStatus = 'approved';
+        }
+        resolvedNextStatus = nextStatus;
 
         const targetBalId = String(reqData.fingerprintId || reqData.rawUserId || reqData.userId || '').replace(/^emp_/, '').trim();
         const targetOrg = normalizeOrgId(reqData.organizationId || requestedOrg);
@@ -1351,13 +1914,13 @@ export const leaveService = {
           activeBalRef = rootBalRef;
         }
 
-        if (balanceSnap.exists()) {
+        // Only mutate balance when finalizing APPROVED or REJECTED (keep pendingDays reserved during awaiting_confirmation!)
+        if (nextStatus !== 'awaiting_confirmation' && balanceSnap.exists()) {
           const bal = balanceSnap.data() as any;
           const reqDays = Number(reqData.totalDays ?? reqData.daysRequested ?? reqData.days_requested ?? reqData.days) || 0;
           const reqCode = String(reqData.leaveTypeCode || reqData.leave_type_code || reqData.leaveType || '').toUpperCase();
           const isReqQuotaExempt = ['DL', 'DUTY', 'DUTY_LEAVE', 'CO', 'COMP', 'COMPENSATORY', 'UL', 'UNPAID', 'NOPAY', 'NO_PAY'].includes(reqCode);
 
-          // Update dynamic balances array
           if (Array.isArray(bal.balances)) {
             const item = bal.balances.find(
               (b: any) =>
@@ -1369,22 +1932,21 @@ export const leaveService = {
               const itemCode = String(item.code || reqCode || '').toUpperCase();
               const isItemQuotaExempt = isReqQuotaExempt || ['DL', 'DUTY', 'DUTY_LEAVE', 'CO', 'COMP', 'COMPENSATORY', 'UL', 'UNPAID', 'NOPAY', 'NO_PAY'].includes(itemCode);
               item.pendingDays = Math.max(0, (item.pendingDays || 0) - reqDays);
-              if (decision === 'approved' && !isItemQuotaExempt) {
+              if (nextStatus === 'approved' && !isItemQuotaExempt) {
                 item.usedDays = (item.usedDays || 0) + reqDays;
                 item.remainingDays = Math.max(0, (item.remainingDays || 0) - reqDays);
               }
             }
           }
 
-          // Update legacy categories
           if (reqData.leaveType === 'unpaid') {
-            if (decision === 'approved' && bal.unpaid) {
+            if (nextStatus === 'approved' && bal.unpaid) {
               bal.unpaid.used = (bal.unpaid.used || 0) + reqDays;
             }
           } else if (bal[reqData.leaveType]) {
             const cat = bal[reqData.leaveType];
             cat.pending = Math.max(0, (cat.pending || 0) - reqDays);
-            if (decision === 'approved' && !isReqQuotaExempt) {
+            if (nextStatus === 'approved' && !isReqQuotaExempt) {
               cat.used = (cat.used || 0) + reqDays;
             }
           }
@@ -1396,9 +1958,45 @@ export const leaveService = {
           }
         }
 
+        const nowIso = new Date().toISOString();
+        const cleanMgrId = String(managerId || '').replace(/^emp_/, '').trim();
+        const stageFields: Record<string, any> = {};
+
+        if (nextStatus === 'awaiting_confirmation') {
+          stageFields.approvedBy = managerName || '';
+          stageFields.approved_by = managerName || '';
+          stageFields.approvedById = cleanMgrId;
+          stageFields.approved_by_id = cleanMgrId;
+          stageFields.approvedAt = nowIso;
+          stageFields.approved_at = nowIso;
+          stageFields.approvalRemarks = comment || '';
+          stageFields.approval_remarks = comment || '';
+        } else if (nextStatus === 'approved') {
+          if (curStatus === 'awaiting_confirmation' || decision === 'confirmed') {
+            stageFields.confirmedBy = managerName || '';
+            stageFields.confirmed_by = managerName || '';
+            stageFields.confirmedById = cleanMgrId;
+            stageFields.confirmed_by_id = cleanMgrId;
+            stageFields.confirmedAt = nowIso;
+            stageFields.confirmed_at = nowIso;
+            stageFields.confirmationRemarks = comment || '';
+            stageFields.confirmation_remarks = comment || '';
+          } else {
+            stageFields.approvedBy = managerName || '';
+            stageFields.approved_by = managerName || '';
+            stageFields.approvedById = cleanMgrId;
+            stageFields.approved_by_id = cleanMgrId;
+            stageFields.approvedAt = nowIso;
+            stageFields.approved_at = nowIso;
+            stageFields.approvalRemarks = comment || '';
+            stageFields.approval_remarks = comment || '';
+          }
+        }
+
         const reviewUpdates = {
-          status: decision,
-          status_upper: decision.toUpperCase(),
+          ...stageFields,
+          status: nextStatus,
+          status_upper: nextStatus.toUpperCase(),
           managerId: managerId || '',
           managerName: managerName || '',
           actionBy: managerName || '',
@@ -1406,21 +2004,29 @@ export const leaveService = {
           managerComment: comment || '',
           actionRemarks: comment || '',
           action_remarks: comment || '',
-          actionAt: new Date().toISOString(),
-          action_at: new Date().toISOString(),
-          reviewedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          actionAt: nowIso,
+          action_at: nowIso,
+          reviewedAt: nowIso,
+          updatedAt: nowIso,
         };
 
         const numId = reqData.requestId || reqData.numericId;
-        const cleanDocId = numId ? `req_${numId}` : requestId;
+        const cleanDocId = numId ? `req_${numId}` : activeDocId;
         const rootReqRef = doc(firestore, 'leave_requests', cleanDocId);
         const orgReqRef = doc(firestore, 'organizations', targetOrg, 'leave_requests', cleanDocId);
         transaction.set(orgReqRef, cleanFirestorePayload(reviewUpdates), { merge: true });
+        if (cleanDocId !== activeDocId && orgSnap.exists()) {
+          transaction.set(orgDocRef, cleanFirestorePayload(reviewUpdates), { merge: true });
+        }
         if (rootSnap.exists() || targetOrg === normalizeOrgId(DEFAULT_ORG_ID)) {
           transaction.set(rootReqRef, cleanFirestorePayload(reviewUpdates), { merge: true });
+          if (cleanDocId !== activeDocId && rootSnap.exists()) {
+            transaction.set(rootDocRef, cleanFirestorePayload(reviewUpdates), { merge: true });
+          }
         }
       });
+
+      return resolvedNextStatus;
     } catch (err: any) {
       console.error('[Firestore] reviewLeaveRequest error:', err);
       throw new Error(err.message || 'Failed to review request');

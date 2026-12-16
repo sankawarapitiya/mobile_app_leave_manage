@@ -20,6 +20,13 @@ export const StatusBadge: React.FC<StatusBadgeProps> = React.memo(({ status, siz
       border: colors.statusPendingBorder,
       Icon: Clock,
     },
+    awaiting_confirmation: {
+      label: 'Awaiting Confirm',
+      bg: colors.primaryLight + '18',
+      color: colors.primary,
+      border: colors.primary + '45',
+      Icon: Clock,
+    },
     approved: {
       label: 'Approved',
       bg: colors.statusApprovedBg,

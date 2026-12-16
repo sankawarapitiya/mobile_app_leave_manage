@@ -2,7 +2,7 @@ import { Linking, Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as IntentLauncher from 'expo-intent-launcher';
 import Constants from 'expo-constants';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from './firebase/config';
 import { AppUpdateInfo, UpdateCheckResult } from '../types';
 import appConfig from '../../app.json';
@@ -18,11 +18,43 @@ export interface DownloadAndInstallResult {
   actionTaken: 'intent_launched' | 'opened_browser' | 'failed';
 }
 
-// Safe version fallbacks reading from runtime Constants or static app.json
+// Authoritative app version reading directly from app.json first so Web & Native stay strictly aligned
 export const CURRENT_APP_VERSION: string =
-  Constants?.expoConfig?.version || appConfig?.expo?.version || '1.0.2';
+  appConfig?.expo?.version || Constants?.expoConfig?.version || '1.0.5';
 export const CURRENT_VERSION_CODE: number =
-  Number(Constants?.expoConfig?.android?.versionCode ?? appConfig?.expo?.android?.versionCode ?? 3);
+  Number(appConfig?.expo?.android?.versionCode ?? Constants?.expoConfig?.android?.versionCode ?? 6);
+
+// Strict runtime version gate state: blocks all database queries/mutations when installed version < latest version
+let _versionGateBlocked = false;
+let _blockingUpdateInfo: AppUpdateInfo | null = null;
+
+export function isClientOutdatedForDatabase(): boolean {
+  return _versionGateBlocked;
+}
+
+export function getBlockingUpdateInfo(): AppUpdateInfo | null {
+  return _blockingUpdateInfo;
+}
+
+export function setVersionGateState(isBlocked: boolean, info: AppUpdateInfo | null): void {
+  _versionGateBlocked = isBlocked;
+  _blockingUpdateInfo = info;
+}
+
+export async function assertClientIsLatestVersion(orgId?: string): Promise<void> {
+  if (_versionGateBlocked) {
+    throw new Error(
+      `Outdated App Version (v${CURRENT_APP_VERSION}): Database access is disabled. Please update to v${_blockingUpdateInfo?.version || 'latest'} to connect.`
+    );
+  }
+  const check = await checkForAppUpdate(orgId);
+  if (check.isUpdateAvailable && check.updateInfo) {
+    setVersionGateState(true, { ...check.updateInfo, forceUpdate: true });
+    throw new Error(
+      `Outdated App Version (v${CURRENT_APP_VERSION}): Only the latest version (v${check.updateInfo.version}) is allowed to connect to the database.`
+    );
+  }
+}
 
 export const DEFAULT_ORG_ID =
   process.env.EXPO_PUBLIC_DEFAULT_ORG_ID || 'DSOFFICE_LUNUGAMWEHERA';
@@ -143,28 +175,30 @@ export async function checkForAppUpdate(orgId?: string): Promise<UpdateCheckResu
 
     const driveInfo = parseGoogleDriveLink(rawApkUrl);
 
-    // Determine if an update is available:
-    // 1. Build number is higher (e.g. 4 > 3)
-    // 2. OR Semantic version is higher (e.g. "1.0.3" > "1.0.2")
+    // Strict Version Policy: ONLY the latest version works and connects to the database!
     const isCodeHigher = remoteVersionCode > CURRENT_VERSION_CODE;
     const isSemverHigher = compareVersions(remoteVersion, CURRENT_APP_VERSION) > 0;
-    const isUpdateAvailable = isCodeHigher || isSemverHigher;
+    const isMinHigher = data.minVersion ? compareVersions(String(data.minVersion), CURRENT_APP_VERSION) > 0 : false;
+    const isUpdateAvailable = isCodeHigher || isSemverHigher || isMinHigher;
 
     const updateInfo: AppUpdateInfo = {
       version: remoteVersion || CURRENT_APP_VERSION,
       versionCode: remoteVersionCode || CURRENT_VERSION_CODE,
-      minVersion: data.minVersion ? String(data.minVersion) : undefined,
+      minVersion: data.minVersion ? String(data.minVersion) : remoteVersion || CURRENT_APP_VERSION,
       releaseDate: data.releaseDate ? String(data.releaseDate) : undefined,
-      releaseNotes: data.releaseNotes || 'General improvements and stability fixes.',
+      releaseNotes: data.releaseNotes || 'Mandatory version update — older versions cannot connect to the database.',
       apkUrl: rawApkUrl,
       directDownloadUrl: driveInfo.directDownloadUrl || rawApkUrl,
       webPreviewUrl: driveInfo.webPreviewUrl || rawApkUrl,
       folderUrl: data.folderUrl ? String(data.folderUrl) : undefined,
-      forceUpdate: Boolean(data.forceUpdate),
+      // Always enforce mandatory update when installed app is behind latest version
+      forceUpdate: isUpdateAvailable ? true : Boolean(data.forceUpdate),
       fileSize: data.fileSize ? String(data.fileSize) : undefined,
       updatedAt: data.updatedAt ? String(data.updatedAt) : undefined,
       updatedBy: data.updatedBy ? String(data.updatedBy) : undefined,
     };
+
+    setVersionGateState(isUpdateAvailable, isUpdateAvailable ? updateInfo : null);
 
     return {
       isUpdateAvailable,
@@ -263,6 +297,9 @@ export async function publishAppUpdate(
     const driveInfo = parseGoogleDriveLink(updateData.apkUrl);
     const payload = {
       ...updateData,
+      minVersion: updateData.version,
+      forceUpdate: true,
+      strictLatestOnly: true,
       directDownloadUrl: driveInfo.directDownloadUrl || updateData.apkUrl,
       webPreviewUrl: driveInfo.webPreviewUrl || updateData.apkUrl,
       updatedAt: new Date().toISOString(),
@@ -545,5 +582,59 @@ export async function oneClickUpdate(
       : 'You are on the latest version. Opened AttendanceApp_Releases folder.',
     version: check.currentVersion,
     url: folderUrl,
+  };
+}
+
+/**
+ * Live real-time listener enforcing "Latest Version Only" policy.
+ * Immediately fires whenever an administrator publishes a newer version in Cloud Firestore.
+ */
+export function subscribeToVersionGate(
+  orgId: string | undefined,
+  onGateChange: (result: UpdateCheckResult) => void
+): () => void {
+  const cleanOrg = (orgId || DEFAULT_ORG_ID).trim().toUpperCase();
+  if (!isFirebaseConfigured || !db) {
+    onGateChange({
+      isUpdateAvailable: false,
+      currentVersion: CURRENT_APP_VERSION,
+      currentVersionCode: CURRENT_VERSION_CODE,
+      updateInfo: null,
+    });
+    return () => {};
+  }
+
+  let cancelled = false;
+  const triggerCheck = async () => {
+    const res = await checkForAppUpdate(cleanOrg);
+    if (!cancelled) {
+      onGateChange(res);
+    }
+  };
+
+  triggerCheck();
+
+  const mobUpdRef = doc(db, 'organizations', cleanOrg, 'mobile_app_users', '_app_update');
+  const orgRef = doc(db, 'organizations', cleanOrg);
+
+  const unsubMob = onSnapshot(
+    mobUpdRef,
+    () => {
+      triggerCheck();
+    },
+    () => {}
+  );
+  const unsubOrg = onSnapshot(
+    orgRef,
+    () => {
+      triggerCheck();
+    },
+    () => {}
+  );
+
+  return () => {
+    cancelled = true;
+    unsubMob();
+    unsubOrg();
   };
 }

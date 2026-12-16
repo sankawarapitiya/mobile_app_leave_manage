@@ -151,7 +151,37 @@ export type LeaveType = 'annual' | 'sick' | 'casual' | 'unpaid' | string;
 
 export type HalfDayPeriod = 'first_half' | 'second_half';
 
-export type LeaveRequestStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+export type LeaveRequestStatus =
+  | 'pending'
+  | 'awaiting_confirmation'
+  | 'approved'
+  | 'rejected'
+  | 'cancelled';
+
+export interface ApproverRoleInfo {
+  isApprover: boolean;
+  stage1Departments: string[];
+  stage2Departments: string[];
+}
+
+export interface DepartmentInfo {
+  id: string | number;
+  name: string;
+  code?: string;
+  description?: string;
+  color?: string;
+  approver1Id?: string;
+  approver1Name?: string;
+  approver1Ids?: string[];
+  approver1Names?: string[];
+  approver2Id?: string;
+  approver2Name?: string;
+  approver2Ids?: string[];
+  approver2Names?: string[];
+  employeeCount?: number;
+  orgId?: string;
+  updatedAt?: string;
+}
 
 export interface LeaveRequest {
   id: string;
@@ -204,6 +234,18 @@ export interface LeaveRequest {
   action_remarks?: string;
   actionAt?: string;
   action_at?: string;
+  approvedBy?: string;
+  approvedById?: string;
+  approvedAt?: string;
+  approvalRemarks?: string;
+  confirmedBy?: string;
+  confirmedById?: string;
+  confirmedAt?: string;
+  confirmationRemarks?: string;
+  deptApprover1Id?: string;
+  deptApprover1Name?: string;
+  deptApprover2Id?: string;
+  deptApprover2Name?: string;
   createdAt: string;
   updatedAt?: string;
   reviewedAt?: string;
