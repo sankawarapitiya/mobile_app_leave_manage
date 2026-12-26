@@ -20,9 +20,9 @@ export interface DownloadAndInstallResult {
 
 // Authoritative app version reading directly from app.json first so Web & Native stay strictly aligned
 export const CURRENT_APP_VERSION: string =
-  appConfig?.expo?.version || Constants?.expoConfig?.version || '1.0.5';
+  appConfig?.expo?.version || Constants?.expoConfig?.version || '1.0.6';
 export const CURRENT_VERSION_CODE: number =
-  Number(appConfig?.expo?.android?.versionCode ?? Constants?.expoConfig?.android?.versionCode ?? 6);
+  Number(appConfig?.expo?.android?.versionCode ?? Constants?.expoConfig?.android?.versionCode ?? 7);
 
 // Strict runtime version gate state: blocks all database queries/mutations when installed version < latest version
 let _versionGateBlocked = false;

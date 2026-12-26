@@ -19,6 +19,7 @@ import {
   Building2,
   CheckCircle2,
   Users,
+  PlayCircle,
   ChevronRight,
   RefreshCw,
   UploadCloud,
@@ -55,6 +56,7 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
     currentOrgName,
     rbacPolicy,
     canAccessModule,
+    requestReplayIntro,
   } = useAuthStore(
     useShallow((s) => ({
       user: s.user,
@@ -63,6 +65,7 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
       currentOrgName: s.currentOrgName,
       rbacPolicy: s.rbacPolicy,
       canAccessModule: s.canAccessModule,
+      requestReplayIntro: s.requestReplayIntro,
     }))
   );
   void rbacPolicy;
@@ -606,6 +609,19 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
               </Pressable>
             )}
           </View>
+        </View>
+
+        {/* Replay App Intro Video */}
+        <View style={styles.section}>
+          <CustomButton
+            title="Watch App Intro Video"
+            variant="outline"
+            icon={<PlayCircle size={16} color={colors.primary} />}
+            onPress={() => {
+              triggerHaptic.selection();
+              requestReplayIntro();
+            }}
+          />
         </View>
 
         {/* Sign Out */}

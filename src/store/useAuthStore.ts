@@ -129,6 +129,8 @@ interface AuthState {
   rbacPolicy: RbacPolicyState;
   isVersionLocked: boolean;
   versionLockInfo: AppUpdateInfo | null;
+  introReplayNonce: number;
+  requestReplayIntro: () => void;
 
   initialize: () => Promise<void>;
   recheckVersionGate: () => Promise<void>;
@@ -198,6 +200,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   rbacPolicy: DEFAULT_RBAC_POLICY,
   isVersionLocked: false,
   versionLockInfo: null,
+  introReplayNonce: 0,
+  requestReplayIntro: () => set((s) => ({ introReplayNonce: s.introReplayNonce + 1 })),
 
   recheckVersionGate: async () => {
     const orgId = normalizeOrgId(get().user?.orgId || get().currentOrgId || DEFAULT_ORG_ID);

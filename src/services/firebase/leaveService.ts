@@ -660,6 +660,15 @@ export const leaveService = {
       let hasOrgData = false;
       let lastEmittedUpdatedAt = 0;
 
+      const parseUpdatedMs = (val: any): number => {
+        if (!val) return 0;
+        if (typeof val === 'number' && Number.isFinite(val)) return val;
+        if (typeof val?.toMillis === 'function') return val.toMillis();
+        if (typeof val?.seconds === 'number') return val.seconds * 1000;
+        const parsed = new Date(val).getTime();
+        return Number.isFinite(parsed) ? parsed : 0;
+      };
+
       const handleBalanceSnap = (snapshot: any, fromOrgPartition: boolean) => {
         if (!snapshot.exists()) return;
         const data = snapshot.data();
@@ -669,13 +678,15 @@ export const leaveService = {
         if (!fromOrgPartition && hasOrgData) {
           return;
         }
-        const updatedTime = new Date(data.updatedAt || 0).getTime();
+        const updatedTime = parseUpdatedMs(data.updatedAt);
+        // Always accept live updates from the authoritative org partition (avoids clock-skew or NaN drops)
         if (
+          fromOrgPartition ||
           !hasEmittedData ||
-          (fromOrgPartition && !hasOrgData) ||
+          updatedTime === 0 ||
           updatedTime >= lastEmittedUpdatedAt
         ) {
-          lastEmittedUpdatedAt = updatedTime;
+          if (updatedTime > 0) lastEmittedUpdatedAt = updatedTime;
           hasEmittedData = true;
           if (fromOrgPartition) hasOrgData = true;
           const normalized = normalizeCloudLeaveBalances(data, targetId);

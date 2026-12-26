@@ -8,11 +8,13 @@ import {
   Pressable,
   Alert,
   Platform,
+  PanResponder,
 } from 'react-native';
 import {
   Plus,
   Calendar,
   Sparkles,
+  ChevronLeft,
   ChevronRight,
   Gift,
   Building2,
@@ -164,7 +166,12 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
   const [holidays, setHolidays] = useState<CompanyHoliday[]>([]);
   const [loadedKey, setLoadedKey] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
-  const [attendanceViewMode, setAttendanceViewMode] = useState<'daily' | 'raw'>('daily');
+  const [attendanceViewMode, setAttendanceViewMode] = useState<'daily' | 'monthly' | 'raw'>('daily');
+  const [monthlyCursor, setMonthlyCursor] = useState<{ year: number; month: number }>(() => {
+    const d = new Date();
+    return { year: d.getFullYear(), month: d.getMonth() };
+  });
+  const lastDailyTapRef = useRef<number>(0);
   const [countdownNowMs, setCountdownNowMs] = useState<number>(() => Date.now());
   const [countdownSoundEnabled, setCountdownSoundEnabled] = useState<boolean>(true);
   const notifiedFullDayKeyRef = useRef<string>('');
@@ -333,6 +340,109 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
       balanceRows: rows,
     };
   }, [balances]);
+
+  const goPrevMonth = useCallback(() => {
+    triggerHaptic.selection();
+    setMonthlyCursor((prev) => {
+      if (prev.month === 0) return { year: prev.year - 1, month: 11 };
+      return { year: prev.year, month: prev.month - 1 };
+    });
+  }, []);
+
+  const goNextMonth = useCallback(() => {
+    const nowD = new Date();
+    const curY = nowD.getFullYear();
+    const curM = nowD.getMonth();
+    setMonthlyCursor((prev) => {
+      if (prev.year > curY || (prev.year === curY && prev.month >= curM)) return prev;
+      triggerHaptic.selection();
+      if (prev.month === 11) return { year: prev.year + 1, month: 0 };
+      return { year: prev.year, month: prev.month + 1 };
+    });
+  }, []);
+
+  const handleDailyTabPress = useCallback(() => {
+    const nowTs = Date.now();
+    const delta = nowTs - lastDailyTapRef.current;
+    lastDailyTapRef.current = nowTs;
+    triggerHaptic.selection();
+
+    if (delta > 0 && delta < 380) {
+      lastDailyTapRef.current = 0;
+      if (attendanceViewMode === 'monthly') {
+        setAttendanceViewMode('daily');
+      } else {
+        const d = new Date();
+        setMonthlyCursor({ year: d.getFullYear(), month: d.getMonth() });
+        setAttendanceViewMode('monthly');
+      }
+      return;
+    }
+
+    if (attendanceViewMode !== 'daily') {
+      setAttendanceViewMode('daily');
+    }
+  }, [attendanceViewMode]);
+
+  const monthlySwipeResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_evt, gestureState) =>
+          Math.abs(gestureState.dx) > 26 && Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.35,
+        onPanResponderRelease: (_evt, gestureState) => {
+          if (gestureState.dx > 40) {
+            // Swipe right -> previous month
+            goPrevMonth();
+          } else if (gestureState.dx < -40) {
+            // Swipe left -> next month
+            goNextMonth();
+          }
+        },
+      }),
+    [goPrevMonth, goNextMonth]
+  );
+
+  const monthlyAttendanceData = useMemo(() => {
+    const ymPrefix = `${monthlyCursor.year}-${String(monthlyCursor.month + 1).padStart(2, '0')}`;
+    const rows = (dailyAttendance || [])
+      .filter((d) => String(d.date || '').startsWith(ymPrefix))
+      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+
+    const totalDays = rows.length;
+    let fullDays = 0;
+    let graceOrHalfDays = 0;
+    let totalMinutes = 0;
+
+    rows.forEach((d) => {
+      const st = String(d.dailyStatus || '').toLowerCase();
+      if (st.includes('full day')) fullDays += 1;
+      else if (st.includes('grace') || st.includes('half') || st.includes('late') || st.includes('short')) {
+        graceOrHalfDays += 1;
+      }
+      totalMinutes += Number(d.workedMinutes) || 0;
+    });
+
+    const totalHrs = Math.floor(totalMinutes / 60);
+    const totalRemMins = Math.round(totalMinutes % 60);
+    const monthLabel = new Date(monthlyCursor.year, monthlyCursor.month, 1).toLocaleDateString('en-US', {
+      month: 'long',
+      year: 'numeric',
+    });
+
+    const nowD = new Date();
+    const isCurrentMonth =
+      monthlyCursor.year === nowD.getFullYear() && monthlyCursor.month === nowD.getMonth();
+
+    return {
+      rows,
+      totalDays,
+      fullDays,
+      graceOrHalfDays,
+      totalHoursFormatted: `${totalHrs}h ${String(totalRemMins).padStart(2, '0')}m`,
+      monthLabel,
+      isCurrentMonth,
+    };
+  }, [dailyAttendance, monthlyCursor]);
 
   const upcomingApprovedLeave = useMemo(() => {
     const startOfToday = new Date();
@@ -752,7 +862,9 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                       Biometric Attendance
                     </Text>
                     <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 11 }]}>
-                      Check-In (First Punch) • Check-Out (Last Punch)
+                      {attendanceViewMode === 'monthly'
+                        ? 'Monthly View • Swipe right for previous month'
+                        : 'Double-tap Daily for Monthly view'}
                     </Text>
                   </View>
                 </View>
@@ -770,13 +882,10 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                     ]}
                   >
                     <Pressable
-                      onPress={() => {
-                        triggerHaptic.selection();
-                        setAttendanceViewMode('daily');
-                      }}
+                      onPress={handleDailyTabPress}
                       style={[
                         styles.toggleTab,
-                        attendanceViewMode === 'daily' && {
+                        (attendanceViewMode === 'daily' || attendanceViewMode === 'monthly') && {
                           backgroundColor: colors.card,
                           borderRadius: borderRadius.xs,
                           ...elevation.sm,
@@ -787,13 +896,19 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                         style={[
                           typography.caption,
                           {
-                            color: attendanceViewMode === 'daily' ? colors.primary : colors.textTertiary,
-                            fontWeight: attendanceViewMode === 'daily' ? '700' : '500',
+                            color:
+                              attendanceViewMode === 'daily' || attendanceViewMode === 'monthly'
+                                ? colors.primary
+                                : colors.textTertiary,
+                            fontWeight:
+                              attendanceViewMode === 'daily' || attendanceViewMode === 'monthly'
+                                ? '700'
+                                : '500',
                             fontSize: 11,
                           },
                         ]}
                       >
-                        Daily
+                        {attendanceViewMode === 'monthly' ? 'Monthly' : 'Daily'}
                       </Text>
                     </Pressable>
                     <Pressable
@@ -990,7 +1105,249 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                 </Pressable>
               )}
 
-              {attendanceViewMode === 'daily' ? (
+              {attendanceViewMode === 'monthly' ? (
+                <View
+                  {...monthlySwipeResponder.panHandlers}
+                  style={{
+                    backgroundColor: colors.card,
+                    borderColor: colors.border,
+                    borderWidth: 1,
+                    borderRadius: borderRadius.lg,
+                    overflow: 'hidden',
+                    ...elevation.sm,
+                  }}
+                >
+                  {/* Month Navigation Bar */}
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      paddingHorizontal: 12,
+                      paddingVertical: 10,
+                      borderBottomWidth: 1,
+                      borderBottomColor: colors.border,
+                      backgroundColor: colors.surfaceSubtle,
+                    }}
+                  >
+                    <Pressable
+                      onPress={goPrevMonth}
+                      hitSlop={8}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 2,
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: borderRadius.sm,
+                        backgroundColor: colors.card,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      <ChevronLeft size={14} color={colors.primary} />
+                      <Text style={[typography.caption, { color: colors.primary, fontWeight: '700', fontSize: 11 }]}>
+                        Prev
+                      </Text>
+                    </Pressable>
+
+                    <View style={{ alignItems: 'center' }}>
+                      <Text style={[typography.subtitle2, { color: colors.textPrimary, fontWeight: '800' }]}>
+                        {monthlyAttendanceData.monthLabel}
+                      </Text>
+                      <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 10 }]}>
+                        Swipe right → previous month
+                      </Text>
+                    </View>
+
+                    <Pressable
+                      onPress={goNextMonth}
+                      disabled={monthlyAttendanceData.isCurrentMonth}
+                      hitSlop={8}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 2,
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: borderRadius.sm,
+                        backgroundColor: colors.card,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        opacity: monthlyAttendanceData.isCurrentMonth ? 0.4 : 1,
+                      }}
+                    >
+                      <Text style={[typography.caption, { color: colors.primary, fontWeight: '700', fontSize: 11 }]}>
+                        Next
+                      </Text>
+                      <ChevronRight size={14} color={colors.primary} />
+                    </Pressable>
+                  </View>
+
+                  {/* Monthly Summary KPI Strip */}
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      paddingHorizontal: 10,
+                      paddingVertical: 10,
+                      gap: 6,
+                      borderBottomWidth: 1,
+                      borderBottomColor: colors.border,
+                    }}
+                  >
+                    {[
+                      { label: 'Present', val: `${monthlyAttendanceData.totalDays}d`, color: colors.primary },
+                      { label: 'Full Day', val: `${monthlyAttendanceData.fullDays}d`, color: colors.success },
+                      { label: 'Grace/Half', val: `${monthlyAttendanceData.graceOrHalfDays}d`, color: colors.warning },
+                      { label: 'Total Hrs', val: monthlyAttendanceData.totalHoursFormatted, color: colors.textPrimary },
+                    ].map((stat) => (
+                      <View
+                        key={stat.label}
+                        style={{
+                          flex: 1,
+                          backgroundColor: colors.surfaceSubtle,
+                          borderRadius: borderRadius.sm,
+                          paddingVertical: 6,
+                          paddingHorizontal: 6,
+                          alignItems: 'center',
+                        }}
+                      >
+                        <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 10 }]}>
+                          {stat.label}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: stat.color, fontWeight: '800', fontSize: 12, marginTop: 1 }]}
+                        >
+                          {stat.val}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+
+                  {/* Tidy Monthly Attendance Table */}
+                  {monthlyAttendanceData.rows.length > 0 ? (
+                    <View>
+                      {/* Table Header */}
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          paddingHorizontal: 12,
+                          paddingVertical: 7,
+                          backgroundColor: colors.surfaceSubtle,
+                          borderBottomWidth: 1,
+                          borderBottomColor: colors.border,
+                        }}
+                      >
+                        <Text style={[typography.caption, { flex: 1.35, color: colors.textSecondary, fontWeight: '700', fontSize: 10.5 }]}>
+                          DATE
+                        </Text>
+                        <Text style={[typography.caption, { flex: 0.9, color: colors.textSecondary, fontWeight: '700', fontSize: 10.5, textAlign: 'center' }]}>
+                          IN
+                        </Text>
+                        <Text style={[typography.caption, { flex: 0.9, color: colors.textSecondary, fontWeight: '700', fontSize: 10.5, textAlign: 'center' }]}>
+                          OUT
+                        </Text>
+                        <Text style={[typography.caption, { flex: 0.85, color: colors.textSecondary, fontWeight: '700', fontSize: 10.5, textAlign: 'center' }]}>
+                          HRS
+                        </Text>
+                        <Text style={[typography.caption, { flex: 1.15, color: colors.textSecondary, fontWeight: '700', fontSize: 10.5, textAlign: 'right' }]}>
+                          STATUS
+                        </Text>
+                      </View>
+
+                      {monthlyAttendanceData.rows.map((day, idx) => {
+                        const statusStr = String(day.dailyStatus || '');
+                        const isFull = statusStr.toLowerCase().includes('full day');
+                        const isGraceOrHalf =
+                          statusStr.toLowerCase().includes('grace') ||
+                          statusStr.toLowerCase().includes('half') ||
+                          statusStr.toLowerCase().includes('late');
+                        const badgeBg = isFull
+                          ? colors.successBg
+                          : isGraceOrHalf
+                          ? colors.warningBg
+                          : colors.surfaceSubtle;
+                        const badgeColor = isFull
+                          ? colors.success
+                          : isGraceOrHalf
+                          ? colors.warning
+                          : colors.textSecondary;
+                        const shortIn = day.checkInTime && day.checkInTime !== '-' ? day.checkInTime.slice(0, 5) : '-';
+                        const shortOut = day.checkOutTime && day.checkOutTime !== '-' ? day.checkOutTime.slice(0, 5) : '-';
+                        const dayNum = String(day.date || '').slice(8, 10);
+                        const shortDay = String(day.dayName || '').slice(0, 3);
+                        const compactStatus = isFull
+                          ? 'Full'
+                          : statusStr.toLowerCase().includes('half')
+                          ? 'Half'
+                          : statusStr.toLowerCase().includes('grace')
+                          ? 'Grace'
+                          : day.punchCount === 1
+                          ? '1 Punch'
+                          : statusStr.slice(0, 10) || '-';
+
+                        return (
+                          <View
+                            key={day.id}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              paddingHorizontal: 12,
+                              paddingVertical: 9,
+                              borderBottomWidth: idx === monthlyAttendanceData.rows.length - 1 ? 0 : StyleSheet.hairlineWidth,
+                              borderBottomColor: colors.border,
+                            }}
+                          >
+                            <View style={{ flex: 1.35 }}>
+                              <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '700', fontSize: 11.5 }]}>
+                                {shortDay} {dayNum}
+                              </Text>
+                              <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 9.5 }]}>
+                                {day.date}
+                              </Text>
+                            </View>
+                            <Text style={[typography.caption, { flex: 0.9, color: colors.textPrimary, fontWeight: '600', fontSize: 11, textAlign: 'center', fontVariant: ['tabular-nums'] }]}>
+                              {shortIn}
+                            </Text>
+                            <Text style={[typography.caption, { flex: 0.9, color: colors.textPrimary, fontWeight: '600', fontSize: 11, textAlign: 'center', fontVariant: ['tabular-nums'] }]}>
+                              {shortOut}
+                            </Text>
+                            <Text style={[typography.caption, { flex: 0.85, color: colors.textSecondary, fontWeight: '600', fontSize: 11, textAlign: 'center' }]}>
+                              {day.workedFormatted || '-'}
+                            </Text>
+                            <View style={{ flex: 1.15, alignItems: 'flex-end' }}>
+                              <View
+                                style={{
+                                  backgroundColor: badgeBg,
+                                  paddingHorizontal: 7,
+                                  paddingVertical: 2,
+                                  borderRadius: borderRadius.full,
+                                }}
+                              >
+                                <Text numberOfLines={1} style={[typography.caption, { color: badgeColor, fontWeight: '700', fontSize: 10 }]}>
+                                  {compactStatus}
+                                </Text>
+                              </View>
+                            </View>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ) : (
+                    <View style={{ paddingVertical: 28, paddingHorizontal: 16, alignItems: 'center', gap: 6 }}>
+                      <CalendarDays size={28} color={colors.textTertiary} />
+                      <Text style={[typography.subtitle2, { color: colors.textPrimary }]}>
+                        No Attendance in {monthlyAttendanceData.monthLabel}
+                      </Text>
+                      <Text style={[typography.caption, { color: colors.textSecondary, textAlign: 'center' }]}>
+                        Swipe right or tap Prev to check earlier months.
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              ) : attendanceViewMode === 'daily' ? (
                 dailyAttendance && dailyAttendance.length > 0 ? (
                   <View style={{ gap: 10 }}>
                     {dailyAttendance.slice(0, 10).map((day) => {
