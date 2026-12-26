@@ -20,17 +20,24 @@ import {
   Check,
   AlertCircle,
   X,
+  UserCheck,
+  ShieldCheck,
 } from 'lucide-react-native';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import { leaveService } from '../../services/firebase/leaveService';
 import {
   LeaveType,
+  LeaveRequest,
   HalfDayPeriod,
   UserLeaveBalances,
   CompanyHoliday,
+  CloudLeaveCategory,
+  WorkCoverMode,
 } from '../../types';
+import { isManagerOrAdminUser, parseApproverIds } from '../../utils/userUtils';
 import { CustomButton } from '../../components/CustomButton';
+import { DropdownSelect, DropdownOption } from '../../components/DropdownSelect';
 import {
   calculateWorkingDays,
   getMarkedRange,
@@ -52,6 +59,7 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
   const { colors, typography, borderRadius } = useTheme();
   const user = useAuthStore((s) => s.user);
   const departments = useAuthStore((s) => s.departments);
+  const approverInfo = useAuthStore((s) => s.approverInfo);
   const userId = user?.uid;
   const orgId = user?.orgId;
   const fpId = user?.fingerprintId || user?.fingerprint_id || user?.rawUserId;
@@ -63,7 +71,11 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
 
   const [balances, setBalances] = useState<UserLeaveBalances | null>(null);
   const [holidays, setHolidays] = useState<CompanyHoliday[]>([]);
+  const [leaveCategories, setLeaveCategories] = useState<CloudLeaveCategory[]>([]);
+  const [orgEmployees, setOrgEmployees] = useState<any[]>([]);
+  const [orgRequests, setOrgRequests] = useState<LeaveRequest[]>([]);
   const [selectedType, setSelectedType] = useState<LeaveType>('casual');
+  const [workCoverUserId, setWorkCoverUserId] = useState<string>('');
 
   // Dates
   const [startDate, setStartDate] = useState<string | null>(null);
@@ -88,9 +100,15 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
       fpId
     );
     const unsubHol = leaveService.subscribeToCompanyHolidays(setHolidays, orgId);
+    const unsubCats = leaveService.subscribeToLeaveCategories(orgId || '', setLeaveCategories);
+    const unsubEmps = leaveService.subscribeToOrganizationEmployees(orgId || '', setOrgEmployees);
+    const unsubReqs = leaveService.subscribeToAllOrgLeaveRequests(orgId || '', setOrgRequests);
     return () => {
       unsubBal();
       unsubHol();
+      unsubCats();
+      unsubEmps();
+      unsubReqs();
     };
   }, [userId, orgId, fpId]);
 
@@ -119,6 +137,7 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
           isPaid: b.isPaid,
           pendingDays: pending,
           isQuotaExempt,
+          workCoverMode: b.workCoverMode,
         };
       });
     }
@@ -129,6 +148,141 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
   const selectedTypeItem = useMemo(() => {
     return availableLeaveTypes.find((t) => t.type === selectedType || t.code === selectedType) || availableLeaveTypes[0];
   }, [availableLeaveTypes, selectedType]);
+
+  // Resolve Work Cover Mode ('none' | 'optional' | 'mandatory') from balance item or cloud leave categories
+  const workCoverMode: WorkCoverMode = useMemo(() => {
+    const fromItem = (selectedTypeItem as any)?.workCoverMode;
+    if (fromItem && ['none', 'optional', 'mandatory'].includes(String(fromItem).toLowerCase())) {
+      return String(fromItem).toLowerCase() as WorkCoverMode;
+    }
+    const selId = String(selectedTypeItem?.id || '').trim();
+    const selCode = String(selectedTypeItem?.code || '').trim().toUpperCase();
+    const selLabel = String(selectedTypeItem?.label || '').trim().toLowerCase();
+    for (const cat of leaveCategories || []) {
+      for (const lt of cat.leaveTypes || []) {
+        const match =
+          (selId && String(lt.id) === selId) ||
+          (selCode && String(lt.code || '').toUpperCase() === selCode) ||
+          (selLabel && String(lt.name || '').trim().toLowerCase() === selLabel);
+        if (match) {
+          const m = String(lt.workCoverMode || lt.work_cover_mode || 'optional').toLowerCase();
+          if (['none', 'optional', 'mandatory'].includes(m)) {
+            return m as WorkCoverMode;
+          }
+        }
+      }
+    }
+    return 'optional';
+  }, [selectedTypeItem, leaveCategories]);
+
+  // All colleagues (excluding current user): own department members FIRST, then other departments
+  const allColleagues = useMemo(() => {
+    const myDeptName = String(user?.department || 'General').trim() || 'General';
+    const myDeptLower = myDeptName.toLowerCase();
+    const myCleanIds = new Set(
+      [user?.uid, user?.rawUserId, user?.fingerprintId, user?.fingerprint_id]
+        .filter(Boolean)
+        .map((v) => String(v).replace(/^emp_/, '').trim())
+    );
+    return (orgEmployees || [])
+      .filter((emp) => {
+        const empId = String(emp.userId || emp.user_id || emp.fingerprintId || emp.id || '')
+          .replace(/^emp_/, '')
+          .trim();
+        return Boolean(empId) && !myCleanIds.has(empId);
+      })
+      .map((emp) => {
+        const cleanId = String(emp.userId || emp.user_id || emp.fingerprintId || emp.id || '')
+          .replace(/^emp_/, '')
+          .trim();
+        const empName = String(emp.name || emp.fullName || `Employee #${cleanId}`).trim();
+        const empDept = String(emp.department || 'General').trim() || 'General';
+        return {
+          id: cleanId,
+          name: empName,
+          department: empDept,
+          isOwnDept: empDept.toLowerCase() === myDeptLower,
+          role: String(emp.role || empDept || 'Staff').trim(),
+        };
+      })
+      .sort((a, b) => {
+        if (a.isOwnDept !== b.isOwnDept) return a.isOwnDept ? -1 : 1;
+        if (!a.isOwnDept && a.department.toLowerCase() !== b.department.toLowerCase()) {
+          return a.department.localeCompare(b.department);
+        }
+        return a.name.localeCompare(b.name);
+      });
+  }, [orgEmployees, user]);
+
+  const ownDeptColleagueCount = useMemo(
+    () => allColleagues.filter((c) => c.isOwnDept).length,
+    [allColleagues]
+  );
+
+  const workCoverOptions: DropdownOption[] = useMemo(() => {
+    const myDeptName = String(user?.department || 'General').trim() || 'General';
+    const list: DropdownOption[] = allColleagues.map((c) => ({
+      label: c.name,
+      value: c.id,
+      subtitle: c.isOwnDept ? `#${c.id} • ${c.role}` : `${c.department} • #${c.id} • ${c.role}`,
+      section: c.isOwnDept ? `My Department — ${myDeptName}` : 'Other Departments',
+    }));
+    if (workCoverMode === 'optional') {
+      return [{ label: 'None (Optional)', value: '', subtitle: 'No work cover person selected' }, ...list];
+    }
+    return list;
+  }, [allColleagues, workCoverMode, user?.department]);
+
+  const selectedWorkCoverPerson = useMemo(() => {
+    return allColleagues.find((c) => c.id === workCoverUserId) || null;
+  }, [allColleagues, workCoverUserId]);
+
+  const isManagerOrAdmin = useMemo(() => isManagerOrAdminUser(user), [user]);
+
+  // Check if the applicant is an assigned Stage 1 Approver for their own department -> request bypasses Stage 1 straight to Stage 2
+  const isApplicantStage1Approver = useMemo(() => {
+    if (!user) return false;
+    const myDeptLower = String(user.department || 'General').trim().toLowerCase();
+    const myCleanIds = new Set(
+      [user.uid, user.rawUserId, user.fingerprintId, user.fingerprint_id]
+        .filter(Boolean)
+        .map((v) => String(v).replace(/^emp_/, '').trim())
+    );
+    const deptA1Ids = parseApproverIds(
+      myDeptInfo?.approver1Ids?.length ? myDeptInfo.approver1Ids : myDeptInfo?.approver1Id
+    );
+    if (deptA1Ids.some((id) => myCleanIds.has(id))) return true;
+    return (approverInfo?.stage1Departments || []).some(
+      (d) => String(d || '').trim().toLowerCase() === myDeptLower
+    );
+  }, [user, myDeptInfo, approverInfo]);
+
+  // Check if the current user is assigned as Work Cover for someone else on the selected dates
+  const workCoverDateConflict = useMemo(() => {
+    if (!startDate || !user) return null;
+    const reqEnd = endDate || startDate;
+    const myCleanIds = new Set(
+      [user.uid, user.rawUserId, user.fingerprintId, user.fingerprint_id]
+        .filter(Boolean)
+        .map((v) => String(v).replace(/^emp_/, '').trim())
+    );
+    if (myCleanIds.size === 0) return null;
+
+    return (
+      (orgRequests || []).find((req) => {
+        const wcId = String(req.workCoverUserId || req.work_cover_user_id || '')
+          .replace(/^emp_/, '')
+          .trim();
+        if (!wcId || !myCleanIds.has(wcId)) return false;
+        const st = String(req.status || '').toLowerCase();
+        if (st === 'rejected' || st === 'cancelled') return false;
+        const cStart = req.startDate || req.start_date || '';
+        const cEnd = req.endDate || req.end_date || cStart;
+        if (!cStart) return false;
+        return cStart <= reqEnd && cEnd >= startDate;
+      }) || null
+    );
+  }, [startDate, endDate, user, orgRequests]);
 
   const now = new Date();
   const currentYear = now.getFullYear();
@@ -234,6 +388,25 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
       triggerHaptic.error();
       return;
     }
+    if (workCoverDateConflict && !isManagerOrAdmin) {
+      const cStart = workCoverDateConflict.startDate || workCoverDateConflict.start_date;
+      const cEnd = workCoverDateConflict.endDate || workCoverDateConflict.end_date || cStart;
+      const rangeText = cStart === cEnd ? cStart : `${cStart} to ${cEnd}`;
+      setErrorMessage(
+        `You are assigned as Work Cover for ${workCoverDateConflict.userName || 'a colleague'} (${rangeText}). Only a Manager or Admin can apply leave for you on these dates.`
+      );
+      triggerHaptic.error();
+      return;
+    }
+    if (workCoverMode === 'mandatory' && !workCoverUserId) {
+      setErrorMessage(
+        allColleagues.length === 0
+          ? `Work cover person is mandatory for ${selectedTypeItem?.label || selectedType}, but no colleagues were found. Please contact HR/Admin.`
+          : `Please select a Work Cover Person for ${selectedTypeItem?.label || selectedType}.`
+      );
+      triggerHaptic.error();
+      return;
+    }
     if (!reason.trim()) {
       setErrorMessage('Please provide a reason for your leave request.');
       triggerHaptic.error();
@@ -264,18 +437,28 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
         halfDayPeriod: isHalfDay ? halfDayPeriod : undefined,
         totalDays: calculatedWorkingDays,
         reason: reason.trim(),
+        workCoverUserId: workCoverMode === 'none' ? undefined : workCoverUserId || undefined,
+        workCoverUserName:
+          workCoverMode === 'none' ? undefined : selectedWorkCoverPerson?.name || undefined,
         attachmentName: attachment?.name || '',
         attachmentUrl: attachment?.uri || '',
-        deptApprover1Id: myDeptInfo?.approver1Id || '',
+        deptApprover1Id: myDeptInfo?.approver1Ids?.length
+          ? myDeptInfo.approver1Ids.join(',')
+          : myDeptInfo?.approver1Id || '',
         deptApprover1Name: myDeptInfo?.approver1Name || '',
-        deptApprover2Id: myDeptInfo?.approver2Id || '',
+        deptApprover2Id: myDeptInfo?.approver2Ids?.length
+          ? myDeptInfo.approver2Ids.join(',')
+          : myDeptInfo?.approver2Id || '',
         deptApprover2Name: myDeptInfo?.approver2Name || '',
+        stage1Bypassed: isApplicantStage1Approver,
       });
 
       triggerHaptic.success();
       toast.success(
-        'Leave request submitted',
-        `${calculatedWorkingDays} day(s) of ${selectedTypeItem?.label || selectedType} sent for approval.`
+        isApplicantStage1Approver ? 'Sent directly to Stage 2' : 'Leave request submitted',
+        isApplicantStage1Approver
+          ? `${calculatedWorkingDays} day(s) of ${selectedTypeItem?.label || selectedType} routed straight to Stage 2 Confirmation.`
+          : `${calculatedWorkingDays} day(s) of ${selectedTypeItem?.label || selectedType} sent for approval.`
       );
       navigation.navigate('Leaves');
 
@@ -283,6 +466,7 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
       setStartDate(null);
       setEndDate(null);
       setIsHalfDay(false);
+      setWorkCoverUserId('');
       setReason('');
       setAttachment(null);
     } catch (err: any) {
@@ -575,6 +759,31 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
               Requested days ({calculatedWorkingDays}) exceed your remaining balance ({availableBalance}).
             </Text>
           )}
+
+          {workCoverDateConflict && !isManagerOrAdmin && (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                marginTop: 8,
+                padding: 10,
+                backgroundColor: colors.dangerBg,
+                borderColor: colors.danger,
+                borderWidth: 1,
+                borderRadius: borderRadius.md,
+              }}
+            >
+              <AlertCircle size={15} color={colors.danger} />
+              <Text style={[typography.caption, { color: colors.danger, flex: 1, fontWeight: '600' }]}>
+                You are assigned as Work Cover for {workCoverDateConflict.userName || 'a colleague'} ({workCoverDateConflict.startDate}
+                {workCoverDateConflict.endDate && workCoverDateConflict.endDate !== workCoverDateConflict.startDate
+                  ? ` to ${workCoverDateConflict.endDate}`
+                  : ''}
+                ). Only a Manager or Admin can submit leave for you on these dates.
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* 3. Half-Day Toggle */}
@@ -678,6 +887,105 @@ export const ApplyLeaveScreen: React.FC<{ navigation: any }> = ({ navigation }) 
             </View>
           )}
         </View>
+
+        {/* Work Cover Person Selector (Configured per Leave Type) */}
+        {workCoverMode !== 'none' && (
+          <View style={styles.section}>
+            <View style={styles.labelWithCounter}>
+              <Text style={[typography.subtitle1, { color: colors.textPrimary }]}>
+                Work Cover Person
+              </Text>
+              <View
+                style={{
+                  backgroundColor:
+                    workCoverMode === 'mandatory' ? colors.warningBg : colors.surfaceSubtle,
+                  borderColor:
+                    workCoverMode === 'mandatory' ? colors.warning : colors.border,
+                  borderWidth: 1,
+                  paddingHorizontal: 8,
+                  paddingVertical: 2,
+                  borderRadius: borderRadius.full,
+                }}
+              >
+                <Text
+                  style={[
+                    typography.caption,
+                    {
+                      color:
+                        workCoverMode === 'mandatory' ? colors.warning : colors.textSecondary,
+                      fontWeight: '700',
+                      fontSize: 10,
+                    },
+                  ]}
+                >
+                  {workCoverMode === 'mandatory' ? 'REQUIRED' : 'OPTIONAL'}
+                </Text>
+              </View>
+            </View>
+
+            <DropdownSelect
+              modalTitle="Select Work Cover Person"
+              value={workCoverUserId}
+              options={workCoverOptions}
+              onSelect={(val) => {
+                setWorkCoverUserId(val);
+                if (errorMessage) setErrorMessage('');
+              }}
+              placeholder={
+                allColleagues.length > 0
+                  ? `Search or select colleague (${user?.department || 'General'} first)...`
+                  : 'No colleagues found'
+              }
+              leftIcon={<UserCheck size={16} color={colors.primary} />}
+              preserveCustomValue={false}
+              searchable
+              searchPlaceholder="Search by name, #ID, or department..."
+            />
+
+            <Text
+              style={[
+                typography.caption,
+                {
+                  color:
+                    workCoverMode === 'mandatory' && allColleagues.length === 0
+                      ? colors.danger
+                      : colors.textTertiary,
+                  marginTop: 6,
+                },
+              ]}
+            >
+              {allColleagues.length > 0
+                ? `${ownDeptColleagueCount} in ${user?.department || 'General'} • ${allColleagues.length - ownDeptColleagueCount} in other departments`
+                : 'No other employees found in organization directory.'}
+            </Text>
+          </View>
+        )}
+
+        {/* Stage 1 Approver Direct-to-Stage-2 Routing Notice */}
+        {isApplicantStage1Approver && (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              padding: 12,
+              marginBottom: 14,
+              backgroundColor: colors.primary + '14',
+              borderColor: colors.primary + '45',
+              borderWidth: 1,
+              borderRadius: borderRadius.md,
+            }}
+          >
+            <ShieldCheck size={17} color={colors.primary} />
+            <Text style={[typography.caption, { color: colors.textPrimary, flex: 1, fontWeight: '600' }]}>
+              Direct to Stage 2: As a Stage 1 Approver for {user?.department || 'your department'}, this request will bypass Stage 1 and go straight to{' '}
+              <Text style={{ fontWeight: '800', color: colors.primary }}>
+                {myDeptInfo?.approver2Name || 'Stage 2 Confirmer'}
+              </Text>
+              .
+            </Text>
+          </View>
+        )}
 
         {/* 4. Reason Text Area */}
         <View style={styles.section}>

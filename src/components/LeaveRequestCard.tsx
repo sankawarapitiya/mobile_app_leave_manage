@@ -8,6 +8,7 @@ import {
   MessageSquare,
   X,
   Check,
+  UserCheck,
 } from 'lucide-react-native';
 import { LeaveRequest } from '../types';
 import { useTheme } from '../theme/ThemeContext';
@@ -189,6 +190,28 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
         </View>
       )}
 
+      {/* Work Cover Person Badge */}
+      {(request.workCoverUserName || request.work_cover_user_name) ? (
+        <View
+          style={[
+            styles.workCoverRow,
+            {
+              backgroundColor: colors.primary + '12',
+              borderColor: colors.primary + '38',
+              borderRadius: borderRadius.sm,
+            },
+          ]}
+        >
+          <UserCheck size={13} color={colors.primary} />
+          <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+            Work Cover:{' '}
+            <Text style={{ fontWeight: '700', color: colors.primary }}>
+              {request.workCoverUserName || request.work_cover_user_name}
+            </Text>
+          </Text>
+        </View>
+      ) : null}
+
       {/* Reason Description */}
       {request.reason ? (
         <Text
@@ -303,7 +326,9 @@ export const LeaveRequestCard: React.FC<LeaveRequestCardProps> = React.memo(({
                 )}
               </View>
             ) : null
-          ) : request.status === 'pending' ? (
+          ) : request.status === 'pending' ||
+            (request.status === 'awaiting_confirmation' &&
+              (Boolean(request.stage1Bypassed || request.stage1_bypassed) || !request.approvedBy)) ? (
             <Pressable
               onPress={() => onCancel && onCancel(request.id)}
               style={[
@@ -408,6 +433,15 @@ const styles = StyleSheet.create({
   reasonText: {
     marginBottom: 8,
     fontStyle: 'italic',
+  },
+  workCoverRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 9,
+    borderWidth: 1,
+    marginBottom: 8,
   },
   attachmentRow: {
     flexDirection: 'row',

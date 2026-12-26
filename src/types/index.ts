@@ -90,6 +90,8 @@ export interface LeaveBalanceCategory {
   pending: number;
 }
 
+export type WorkCoverMode = 'none' | 'optional' | 'mandatory';
+
 export interface EmployeeLeaveBalanceItem {
   leaveTypeId: number | string;
   leaveTypeName: string;
@@ -102,6 +104,7 @@ export interface EmployeeLeaveBalanceItem {
   color?: string;
   isPaid?: boolean;
   pendingDays?: number;
+  workCoverMode?: WorkCoverMode;
 }
 
 export interface CloudLeaveType {
@@ -113,6 +116,8 @@ export interface CloudLeaveType {
   isPaid: boolean;
   color: string;
   description?: string;
+  workCoverMode?: WorkCoverMode;
+  work_cover_mode?: WorkCoverMode;
 }
 
 export interface CloudLeaveCategory {
@@ -221,6 +226,10 @@ export interface LeaveRequest {
   reason: string;
   emergencyContact?: string;
   emergency_contact?: string;
+  workCoverUserId?: string;
+  work_cover_user_id?: string;
+  workCoverUserName?: string;
+  work_cover_user_name?: string;
   attachmentUrl?: string;
   attachmentName?: string;
   status: LeaveRequestStatus;
@@ -238,6 +247,8 @@ export interface LeaveRequest {
   approvedById?: string;
   approvedAt?: string;
   approvalRemarks?: string;
+  stage1Bypassed?: boolean;
+  stage1_bypassed?: boolean | number;
   confirmedBy?: string;
   confirmedById?: string;
   confirmedAt?: string;

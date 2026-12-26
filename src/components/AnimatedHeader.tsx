@@ -14,7 +14,7 @@ export const AnimatedHeader: React.FC = React.memo(() => {
   const insets = useSafeAreaInsets();
   const { colors, typography, isDark, toggleTheme, borderRadius, elevation } = useTheme();
   const { isCompact, horizontalPadding } = useResponsiveLayout();
-  const { actionableCount, canReceiveApprovals, openNotificationModal } =
+  const { totalNotificationCount, canReceiveNotifications, openNotificationModal } =
     useApprovalNotifications();
   const user = useAuthStore((s) => s.user);
   const activeRole = useAuthStore((s) => s.activeRole);
@@ -151,16 +151,16 @@ export const AnimatedHeader: React.FC = React.memo(() => {
             </Text>
           </View>
 
-          {/* Approval Notification Bell Button */}
-          {canReceiveApprovals && (
+          {/* Notification Bell Button (Approvals + Work Cover Requests) */}
+          {canReceiveNotifications && (
             <Pressable
               onPress={openNotificationModal}
-              accessibilityLabel={`Approval notifications: ${actionableCount} pending`}
+              accessibilityLabel={`Notifications: ${totalNotificationCount} pending`}
               style={[
                 styles.iconBtn,
                 {
                   backgroundColor:
-                    actionableCount > 0 ? colors.primary + '1C' : colors.surfaceSubtle,
+                    totalNotificationCount > 0 ? colors.primary + '1C' : colors.surfaceSubtle,
                   borderRadius: borderRadius.full,
                   position: 'relative',
                 },
@@ -168,12 +168,12 @@ export const AnimatedHeader: React.FC = React.memo(() => {
             >
               <Bell
                 size={16}
-                color={actionableCount > 0 ? colors.primary : colors.textSecondary}
+                color={totalNotificationCount > 0 ? colors.primary : colors.textSecondary}
               />
-              {actionableCount > 0 && (
+              {totalNotificationCount > 0 && (
                 <View style={styles.bellBadge}>
                   <Text style={styles.bellBadgeText}>
-                    {actionableCount > 9 ? '9+' : actionableCount}
+                    {totalNotificationCount > 9 ? '9+' : totalNotificationCount}
                   </Text>
                 </View>
               )}

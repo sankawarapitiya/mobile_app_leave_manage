@@ -114,6 +114,11 @@ export const ManagerReviewModal: React.FC<ManagerReviewModalProps> = ({
             <Text style={[typography.body2, { color: colors.textSecondary, marginTop: 2 }]}>
               {request.totalDays ?? (request as any).daysRequested ?? 1} {(request.totalDays ?? (request as any).daysRequested ?? 1) === 1 ? 'day' : 'days'} ({String(request.leaveTypeName || request.leaveType || 'General').toUpperCase()} LEAVE)
             </Text>
+            {request.workCoverUserName ? (
+              <Text style={[typography.caption, { color: colors.primary, fontWeight: '700', marginTop: 4 }]}>
+                Work Cover: {request.workCoverUserName}
+              </Text>
+            ) : null}
           </View>
 
           {/* Conflict Warning */}

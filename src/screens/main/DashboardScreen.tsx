@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,7 @@ import {
   RefreshControl,
   Pressable,
   Alert,
+  Platform,
 } from 'react-native';
 import {
   Plus,
@@ -21,6 +22,9 @@ import {
   CalendarDays,
   Timer,
   AlertCircle,
+  CheckCircle2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react-native';
 import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../../theme/ThemeContext';
@@ -48,6 +52,82 @@ import { triggerHaptic } from '../../utils/haptics';
 import { toast } from '../../utils/toast';
 import { useResponsiveLayout } from '../../utils/responsive';
 
+function playFullDayCompleteCue(title: string, body: string) {
+  triggerHaptic.success();
+  if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+
+  // Pleasant 3-note completion chime (C5 -> E5 -> G5)
+  try {
+    const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const notes = [523.25, 659.25, 783.99];
+      notes.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const t = ctx.currentTime + i * 0.14;
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t);
+        gain.gain.setValueAtTime(0.11, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.36);
+      });
+    }
+  } catch {
+    // Ignore autoplay restrictions
+  }
+
+  try {
+    const WebNotif = (window as any).Notification;
+    if (WebNotif) {
+      if (WebNotif.permission === 'granted') {
+        new WebNotif(title, { body });
+      } else if (WebNotif.permission === 'default') {
+        WebNotif.requestPermission()
+          .then((perm: string) => {
+            if (perm === 'granted') new WebNotif(title, { body });
+          })
+          .catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore unsupported environments
+  }
+}
+
+function parseTimeOnDate(dateStr: string, hhmm: string): Date | null {
+  const parts = String(dateStr || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return null;
+  const m = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+  if (!m) return null;
+  let hours = parseInt(m[1], 10);
+  const mins = parseInt(m[2], 10);
+  const secs = m[3] ? parseInt(m[3], 10) : 0;
+  const meridiem = m[4]?.toUpperCase();
+  if (meridiem === 'PM' && hours < 12) hours += 12;
+  if (meridiem === 'AM' && hours === 12) hours = 0;
+  return new Date(parts[0], parts[1] - 1, parts[2], hours, mins, secs, 0);
+}
+
+function formatCountdownHms(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatClockTime(date: Date): string {
+  const hrs = date.getHours();
+  const mins = String(date.getMinutes()).padStart(2, '0');
+  const suffix = hrs >= 12 ? 'PM' : 'AM';
+  const h12 = hrs % 12 === 0 ? 12 : hrs % 12;
+  return `${h12}:${mins} ${suffix}`;
+}
+
 export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
   const { colors, typography, borderRadius, elevation, isDark } = useTheme();
@@ -58,6 +138,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     currentOrgName,
     recentPunches,
     dailyAttendance,
+    workingShift,
     syncError,
     loadRecentPunches,
   } = useAuthStore(
@@ -67,6 +148,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
       currentOrgName: s.currentOrgName,
       recentPunches: s.recentPunches,
       dailyAttendance: s.dailyAttendance,
+      workingShift: s.workingShift,
       syncError: s.syncError,
       loadRecentPunches: s.loadRecentPunches,
     }))
@@ -83,6 +165,10 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
   const [loadedKey, setLoadedKey] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
   const [attendanceViewMode, setAttendanceViewMode] = useState<'daily' | 'raw'>('daily');
+  const [countdownNowMs, setCountdownNowMs] = useState<number>(() => Date.now());
+  const [countdownSoundEnabled, setCountdownSoundEnabled] = useState<boolean>(true);
+  const notifiedFullDayKeyRef = useRef<string>('');
+  const prevRemainingMsRef = useRef<number | null>(null);
 
   // App Update states
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
@@ -259,6 +345,107 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
         new Date(r.startDate || (r as any).start_date) >= startOfToday
     );
   }, [requests]);
+
+  // Live Full-Day Cover Time Countdown based on today's first biometric punch & org working shift
+  const todayCoverInfo = useMemo(() => {
+    const now = new Date(countdownNowMs);
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const todayRow = (dailyAttendance || []).find((d) => d.date === todayStr);
+    if (!todayRow) return null;
+
+    // Disappear once the employee has already punched out (check-out punch recorded)
+    const rawOut = String(todayRow.checkOutTime || '').trim();
+    const hasCheckedOut =
+      (todayRow.punchCount || 0) >= 2 ||
+      (Boolean(rawOut) && rawOut !== '-' && rawOut !== '--' && rawOut.toLowerCase() !== 'pending');
+    if (hasCheckedOut) return null;
+
+    let checkInDate: Date | null = null;
+    const firstPunchTime = todayRow.punches?.[0]?.punchTime;
+    if (firstPunchTime) {
+      checkInDate = parseTimeOnDate(todayStr, firstPunchTime);
+      if (!checkInDate) {
+        const parsed = new Date(firstPunchTime);
+        if (!isNaN(parsed.getTime())) checkInDate = parsed;
+      }
+    }
+    if (!checkInDate && todayRow.checkInTime) {
+      checkInDate = parseTimeOnDate(todayStr, todayRow.checkInTime);
+    }
+    if (!checkInDate) return null;
+
+    const fullDayHours = Number(workingShift?.fullDayHours) > 0 ? Number(workingShift.fullDayHours) : 7.75;
+    const requiredMs = Math.round(fullDayHours * 60 * 60 * 1000);
+    const shiftStart = parseTimeOnDate(todayStr, workingShift?.startTime || '08:30');
+    const shiftEnd = parseTimeOnDate(todayStr, workingShift?.endTime || '16:15');
+
+    let targetEndMs = checkInDate.getTime() + requiredMs;
+    if (shiftStart && shiftEnd) {
+      if (checkInDate.getTime() <= shiftStart.getTime()) {
+        targetEndMs = shiftEnd.getTime();
+      } else if (workingShift?.lateCoverEnd !== false) {
+        // Late arrival: cover full day hours from actual check-in
+        targetEndMs = Math.max(shiftEnd.getTime(), checkInDate.getTime() + requiredMs);
+      } else {
+        targetEndMs = shiftEnd.getTime();
+      }
+    }
+
+    const totalSpanMs = Math.max(1, targetEndMs - checkInDate.getTime());
+    const elapsedMs = Math.max(0, countdownNowMs - checkInDate.getTime());
+    const remainingMs = Math.max(0, targetEndMs - countdownNowMs);
+    const progressPct = Math.min(100, Math.round((elapsedMs / totalSpanMs) * 100));
+
+    return {
+      todayStr,
+      checkInDate,
+      targetEndDate: new Date(targetEndMs),
+      fullDayHours,
+      remainingMs,
+      progressPct,
+      isCompleted: remainingMs === 0,
+      isLateCovering: Boolean(shiftStart && checkInDate.getTime() > shiftStart.getTime() && workingShift?.lateCoverEnd !== false),
+    };
+  }, [dailyAttendance, workingShift, countdownNowMs]);
+
+  const hasTodayCover = Boolean(todayCoverInfo);
+
+  // 1-second timer while today's check-in exists
+  useEffect(() => {
+    if (!hasTodayCover) return;
+    const timer = setInterval(() => {
+      setCountdownNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [hasTodayCover]);
+
+  // Trigger completion notification with sound once when full-day cover time finishes
+  useEffect(() => {
+    if (!todayCoverInfo) {
+      prevRemainingMsRef.current = null;
+      return;
+    }
+    const { todayStr, remainingMs, targetEndDate } = todayCoverInfo;
+    const prevRem = prevRemainingMsRef.current;
+    prevRemainingMsRef.current = remainingMs;
+
+    if (
+      remainingMs === 0 &&
+      prevRem !== null &&
+      prevRem > 0 &&
+      notifiedFullDayKeyRef.current !== todayStr
+    ) {
+      notifiedFullDayKeyRef.current = todayStr;
+      const title = 'Full Day Cover Time Completed!';
+      const body = `You reached your full-day target (${formatClockTime(targetEndDate)}). You may check out now.`;
+      if (countdownSoundEnabled) {
+        playFullDayCompleteCue(title, body);
+      } else {
+        triggerHaptic.success();
+      }
+      toast.success(title, body);
+    }
+  }, [todayCoverInfo, countdownSoundEnabled]);
 
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
@@ -655,6 +842,126 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                   </Pressable>
                 </View>
               </View>
+
+              {/* Live Full-Day Cover Time Countdown Card (Today's Biometric Check-In) */}
+              {todayCoverInfo && (
+                <View
+                  style={{
+                    backgroundColor: todayCoverInfo.isCompleted ? colors.successBg : colors.card,
+                    borderColor: todayCoverInfo.isCompleted ? colors.success : colors.primary + '55',
+                    borderWidth: 1.5,
+                    borderRadius: borderRadius.lg,
+                    padding: 14,
+                    marginBottom: 12,
+                    gap: 10,
+                    ...elevation.sm,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                      {todayCoverInfo.isCompleted ? (
+                        <CheckCircle2 size={20} color={colors.success} />
+                      ) : (
+                        <Timer size={20} color={colors.primary} />
+                      )}
+                      <View style={{ flex: 1 }}>
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: todayCoverInfo.isCompleted ? colors.success : colors.primary,
+                              fontWeight: '800',
+                              fontSize: 10.5,
+                              letterSpacing: 0.3,
+                            },
+                          ]}
+                        >
+                          {todayCoverInfo.isCompleted
+                            ? 'FULL DAY COVER TIME COMPLETED'
+                            : todayCoverInfo.isLateCovering
+                            ? 'LATE COVER • FULL DAY COUNTDOWN'
+                            : 'FULL DAY COVER TIME COUNTDOWN'}
+                        </Text>
+                        <Text
+                          style={[
+                            typography.h3,
+                            {
+                              color: todayCoverInfo.isCompleted ? colors.success : colors.textPrimary,
+                              fontWeight: '800',
+                              fontVariant: ['tabular-nums'],
+                            },
+                          ]}
+                        >
+                          {todayCoverInfo.isCompleted
+                            ? '00:00:00 • Ready to Check Out'
+                            : `${formatCountdownHms(todayCoverInfo.remainingMs)} remaining`}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <Pressable
+                      onPress={() => {
+                        triggerHaptic.selection();
+                        setCountdownSoundEnabled((prev) => !prev);
+                      }}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                        paddingHorizontal: 8,
+                        paddingVertical: 5,
+                        borderRadius: borderRadius.full,
+                        backgroundColor: colors.surfaceSubtle,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                      }}
+                    >
+                      {countdownSoundEnabled ? (
+                        <Volume2 size={13} color={colors.primary} />
+                      ) : (
+                        <VolumeX size={13} color={colors.textTertiary} />
+                      )}
+                      <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700', fontSize: 10.5 }]}>
+                        {countdownSoundEnabled ? 'Sound On' : 'Muted'}
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  {/* Progress Bar */}
+                  <View
+                    style={{
+                      height: 7,
+                      borderRadius: borderRadius.full,
+                      backgroundColor: colors.surfaceSubtle,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <View
+                      style={{
+                        height: '100%',
+                        width: `${todayCoverInfo.progressPct}%`,
+                        backgroundColor: todayCoverInfo.isCompleted ? colors.success : colors.primary,
+                        borderRadius: borderRadius.full,
+                      }}
+                    />
+                  </View>
+
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 11 }]}>
+                      In: <Text style={{ fontWeight: '700', color: colors.textPrimary }}>{formatClockTime(todayCoverInfo.checkInDate)}</Text>
+                    </Text>
+                    <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 11 }]}>
+                      Target ({todayCoverInfo.fullDayHours}h):{' '}
+                      <Text style={{ fontWeight: '700', color: todayCoverInfo.isCompleted ? colors.success : colors.primary }}>
+                        {formatClockTime(todayCoverInfo.targetEndDate)}
+                      </Text>
+                    </Text>
+                    <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700', fontSize: 11 }]}>
+                      {todayCoverInfo.progressPct}%
+                    </Text>
+                  </View>
+                </View>
+              )}
 
               {(firebaseInitError || syncError) && (
                 <Pressable

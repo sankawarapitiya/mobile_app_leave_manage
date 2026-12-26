@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { LeaveRequest } from '../types';
 import { useTheme } from '../theme/ThemeContext';
 import { useAuthStore } from '../store/useAuthStore';
+import { parseApproverIds } from '../utils/userUtils';
 
 interface ApprovalStageStepperProps {
   request: LeaveRequest;
@@ -31,19 +32,37 @@ export const ApprovalStageStepper: React.FC<ApprovalStageStepperProps> = React.m
     deptInfo?.approver2Name ||
     (deptInfo?.approver2Id ? `Member #${deptInfo.approver2Id}` : 'Admin / Final');
 
+  const a1Ids = parseApproverIds(
+    deptInfo?.approver1Ids?.length
+      ? deptInfo.approver1Ids
+      : deptInfo?.approver1Id || request.deptApprover1Id
+  );
+  const applicantCleanId = String(request.rawUserId || request.fingerprintId || request.userId || '')
+    .replace(/^emp_/, '')
+    .trim();
+  const s1Bypassed = Boolean(
+    request.stage1Bypassed ||
+      request.stage1_bypassed ||
+      (st === 'awaiting_confirmation' && !approvedBy) ||
+      (applicantCleanId && a1Ids.includes(applicantCleanId))
+  );
+
   const hasStage2 = Boolean(
     deptInfo?.approver2Id ||
       request.deptApprover2Id ||
       confirmedBy ||
-      st === 'awaiting_confirmation'
+      st === 'awaiting_confirmation' ||
+      s1Bypassed
   );
 
-  const s1Done = Boolean(approvedBy) || st === 'awaiting_confirmation' || st === 'approved';
-  const s1Rejected = st === 'rejected' && !approvedBy;
+  const s1Done = !s1Bypassed && (Boolean(approvedBy) || st === 'awaiting_confirmation' || st === 'approved');
+  const s1Rejected = !s1Bypassed && st === 'rejected' && !approvedBy;
   const s2Done = st === 'approved';
-  const s2Rejected = st === 'rejected' && Boolean(approvedBy);
+  const s2Rejected = st === 'rejected' && (Boolean(approvedBy) || s1Bypassed);
 
-  const s1Color = s1Done
+  const s1Color = s1Bypassed
+    ? colors.textSecondary
+    : s1Done
     ? colors.success
     : s1Rejected
     ? colors.danger
@@ -105,10 +124,12 @@ export const ApprovalStageStepper: React.FC<ApprovalStageStepperProps> = React.m
             numberOfLines={1}
             style={[typography.caption, { color: colors.textPrimary, fontWeight: '700', fontSize: 11.5, marginTop: 2 }]}
           >
-            {approvedBy || (s1Done && !hasStage2 ? actionBy || s1Assigned : s1Assigned)}
+            {s1Bypassed
+              ? 'Bypassed (Stage 1 Approver)'
+              : approvedBy || (s1Done && !hasStage2 ? actionBy || s1Assigned : s1Assigned)}
           </Text>
           <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 10 }]}>
-            {s1Done ? 'Approved' : s1Rejected ? 'Rejected' : 'Awaiting Approval'}
+            {s1Bypassed ? 'Skipped → Direct to Stage 2' : s1Done ? 'Approved' : s1Rejected ? 'Rejected' : 'Awaiting Approval'}
           </Text>
         </View>
 

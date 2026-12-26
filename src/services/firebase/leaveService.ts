@@ -202,6 +202,11 @@ export function normalizeCloudLeaveBalances(data: any, fallbackUserId: string): 
         color: b.color || b.leave_type_color || '#2563eb',
         isPaid: Boolean(b.isPaid ?? b.is_paid ?? true),
         pendingDays: Number(b.pendingDays ?? 0),
+        workCoverMode: (['none', 'optional', 'mandatory'].includes(
+          String(b.workCoverMode || b.work_cover_mode || '').toLowerCase()
+        )
+          ? String(b.workCoverMode || b.work_cover_mode).toLowerCase()
+          : undefined) as 'none' | 'optional' | 'mandatory' | undefined,
       }))
     : [];
 
@@ -447,7 +452,13 @@ export function normalizeLeaveRequest(data: any, fallbackId?: string): LeaveRequ
     halfDayPeriod: resolvedHalfDayPeriod,
     status: validStatus,
     status_upper: validStatus.toUpperCase(),
+    stage1Bypassed: Boolean(data.stage1Bypassed || data.stage1_bypassed),
+    stage1_bypassed: Boolean(data.stage1Bypassed || data.stage1_bypassed),
     reason: data.reason || '',
+    workCoverUserId: data.workCoverUserId || data.work_cover_user_id || undefined,
+    work_cover_user_id: data.work_cover_user_id || data.workCoverUserId || undefined,
+    workCoverUserName: data.workCoverUserName || data.work_cover_user_name || undefined,
+    work_cover_user_name: data.work_cover_user_name || data.workCoverUserName || undefined,
     appliedOn: data.appliedOn || data.createdAt || data.created_at || new Date().toISOString(),
     createdAt: data.createdAt || data.created_at || data.appliedOn || new Date().toISOString(),
     updatedAt: data.updatedAt || data.updated_at || new Date().toISOString(),
@@ -1442,6 +1453,56 @@ export const leaveService = {
     const targetOrg = (reqData.organizationId || DEFAULT_ORG_ID).trim().toUpperCase();
     const newId = `req_${numericId}`;
 
+    const firestore = db;
+
+    // Determine if the applicant is an assigned Stage 1 Approver for their department -> bypass Stage 1 straight to Stage 2
+    let isApplicantStage1Approver = Boolean(reqData.stage1Bypassed || reqData.stage1_bypassed);
+    const passedA1Ids = parseApproverIds(
+      (reqData as any).deptApprover1Ids?.length
+        ? (reqData as any).deptApprover1Ids
+        : reqData.deptApprover1Id
+    );
+    if (rawId && passedA1Ids.includes(rawId)) {
+      isApplicantStage1Approver = true;
+    }
+
+    if (!isApplicantStage1Approver && isFirebaseConfigured && firestore && rawId) {
+      try {
+        let cloudDepts: DepartmentInfo[] = [];
+        const mobDirSnap = await getDoc(
+          doc(firestore, 'organizations', targetOrg, 'mobile_app_users', '_departments_directory')
+        );
+        if (mobDirSnap.exists() && Array.isArray(mobDirSnap.data()?.departments)) {
+          cloudDepts = mobDirSnap.data().departments;
+        } else {
+          const orgDocSnap = await getDoc(doc(firestore, 'organizations', targetOrg));
+          if (orgDocSnap.exists() && Array.isArray(orgDocSnap.data()?.departmentsDirectory)) {
+            cloudDepts = orgDocSnap.data().departmentsDirectory;
+          }
+        }
+        const reqDeptLower = String(reqData.department || 'General').trim().toLowerCase();
+        const matchedDept = cloudDepts.find(
+          (d) => String(d.name || '').trim().toLowerCase() === reqDeptLower
+        );
+        const cloudA1Ids = parseApproverIds(
+          matchedDept?.approver1Ids?.length
+            ? matchedDept.approver1Ids
+            : matchedDept?.approver1Id ||
+                (matchedDept as any)?.approver_1_ids ||
+                (matchedDept as any)?.approver_1_id
+        );
+        if (cloudA1Ids.includes(rawId)) {
+          isApplicantStage1Approver = true;
+        }
+      } catch {
+        // Offline fallback relies on passed deptApprover1Id
+      }
+    }
+
+    const initialStatus: LeaveRequestStatus = isApplicantStage1Approver
+      ? 'awaiting_confirmation'
+      : 'pending';
+
     const newRequest: LeaveRequest = {
       ...reqData,
       id: newId,
@@ -1472,6 +1533,10 @@ export const leaveService = {
       daysRequested: reqData.totalDays,
       days_requested: reqData.totalDays,
       reason: reqData.reason || '',
+      workCoverUserId: reqData.workCoverUserId || reqData.work_cover_user_id || undefined,
+      work_cover_user_id: reqData.work_cover_user_id || reqData.workCoverUserId || undefined,
+      workCoverUserName: reqData.workCoverUserName || reqData.work_cover_user_name || undefined,
+      work_cover_user_name: reqData.work_cover_user_name || reqData.workCoverUserName || undefined,
       isHalfDay: Boolean(reqData.isHalfDay),
       dayType: reqData.isHalfDay
         ? reqData.halfDayPeriod === 'second_half'
@@ -1483,8 +1548,13 @@ export const leaveService = {
           ? 'SECOND_HALF'
           : 'FIRST_HALF'
         : 'FULL_DAY',
-      status: 'pending',
-      status_upper: 'PENDING',
+      status: initialStatus,
+      status_upper: initialStatus.toUpperCase(),
+      stage1Bypassed: isApplicantStage1Approver,
+      stage1_bypassed: isApplicantStage1Approver ? 1 : 0,
+      ...(isApplicantStage1Approver
+        ? { approvalRemarks: 'Stage 1 bypassed — applicant is a Stage 1 Approver' }
+        : {}),
       organizationId: targetOrg,
       org_id: targetOrg,
       createdAt: new Date().toISOString(),
@@ -1496,7 +1566,6 @@ export const leaveService = {
     newRequest.hasConflict = conflict.hasConflict;
     newRequest.conflictingUsers = conflict.conflictingUsers;
 
-    const firestore = db;
     if (!isFirebaseConfigured || !firestore) {
       await new Promise((res) => setTimeout(res, 400));
       // Local balance check
@@ -1656,7 +1725,10 @@ export const leaveService = {
         if (!reqData) throw new Error('Request not found');
 
         const curStatus = String(reqData.status || reqData.status_upper || '').toLowerCase();
-        if (curStatus !== 'pending') {
+        const isStage1BypassedCancelable =
+          curStatus === 'awaiting_confirmation' &&
+          (Boolean(reqData.stage1Bypassed || reqData.stage1_bypassed) || !reqData.approvedBy);
+        if (curStatus !== 'pending' && !isStage1BypassedCancelable) {
           throw new Error('Only pending requests can be cancelled.');
         }
 

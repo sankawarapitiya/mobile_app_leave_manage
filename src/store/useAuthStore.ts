@@ -30,6 +30,10 @@ import {
   resolveEffectiveRole,
 } from '../utils/userUtils';
 import {
+  DEFAULT_SHIFT_CONFIG,
+  WorkingShiftConfig,
+} from '../utils/shiftRules';
+import {
   DEFAULT_RBAC_POLICY,
   RbacModuleKey,
   RbacPolicyState,
@@ -118,6 +122,7 @@ interface AuthState {
   availableOrganizations: OrganizationInfo[];
   recentPunches: AttendanceRecord[];
   dailyAttendance: DailyAttendanceSummary[];
+  workingShift: WorkingShiftConfig;
   mobileAppUsers: EmployeeMobileAccess[];
   departments: DepartmentInfo[];
   approverInfo: ApproverRoleInfo;
@@ -186,6 +191,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   availableOrganizations: [],
   recentPunches: [],
   dailyAttendance: [],
+  workingShift: DEFAULT_SHIFT_CONFIG,
   mobileAppUsers: [],
   departments: [],
   approverInfo: { isApprover: false, stage1Departments: [], stage2Departments: [] },
@@ -371,7 +377,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         authService.fetchOrgShiftConfig(orgId),
       ]);
       const dailySummaries = authService.buildDailyAttendanceSummary(punches, userId, shiftConfig);
-      set({ recentPunches: punches, dailyAttendance: dailySummaries, syncError: null });
+      set({ recentPunches: punches, dailyAttendance: dailySummaries, workingShift: shiftConfig, syncError: null });
     } catch (err: any) {
       console.warn('[useAuthStore] loadRecentPunches error:', err);
       set({

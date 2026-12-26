@@ -6,8 +6,9 @@ import {
   Pressable,
   Modal,
   ScrollView,
+  TextInput,
 } from 'react-native';
-import { ChevronDown, Check, X } from 'lucide-react-native';
+import { ChevronDown, Check, X, Search } from 'lucide-react-native';
 import { useTheme } from '../theme/ThemeContext';
 import { triggerHaptic } from '../utils/haptics';
 
@@ -15,6 +16,7 @@ export interface DropdownOption {
   label: string;
   value: string;
   subtitle?: string;
+  section?: string;
 }
 
 export const EMPLOYEE_ROLE_OPTIONS: DropdownOption[] = [
@@ -67,6 +69,8 @@ interface DropdownSelectProps {
   leftIcon?: React.ReactNode;
   error?: string;
   preserveCustomValue?: boolean;
+  searchable?: boolean;
+  searchPlaceholder?: string;
 }
 
 export const DropdownSelect: React.FC<DropdownSelectProps> = ({
@@ -79,9 +83,12 @@ export const DropdownSelect: React.FC<DropdownSelectProps> = ({
   leftIcon,
   error,
   preserveCustomValue = true,
+  searchable = false,
+  searchPlaceholder = 'Search...',
 }) => {
   const { colors, typography, borderRadius } = useTheme();
   const [open, setOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
 
   const mergedOptions = useMemo(() => {
     const cleanVal = String(value || '').trim();
@@ -102,6 +109,23 @@ export const DropdownSelect: React.FC<DropdownSelectProps> = ({
       ),
     [mergedOptions, value]
   );
+
+  const filteredOptions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!searchable || !q) return mergedOptions;
+    return mergedOptions.filter(
+      (o) =>
+        o.label.toLowerCase().includes(q) ||
+        (o.subtitle && o.subtitle.toLowerCase().includes(q)) ||
+        (o.section && o.section.toLowerCase().includes(q)) ||
+        o.value.toLowerCase().includes(q)
+    );
+  }, [mergedOptions, searchable, searchQuery]);
+
+  const handleClose = () => {
+    setOpen(false);
+    setSearchQuery('');
+  };
 
   return (
     <View>
@@ -155,9 +179,9 @@ export const DropdownSelect: React.FC<DropdownSelectProps> = ({
         visible={open}
         transparent
         animationType="fade"
-        onRequestClose={() => setOpen(false)}
+        onRequestClose={handleClose}
       >
-        <Pressable style={styles.backdrop} onPress={() => setOpen(false)}>
+        <Pressable style={styles.backdrop} onPress={handleClose}>
           <Pressable
             onPress={(e) => e.stopPropagation()}
             style={[
@@ -173,59 +197,126 @@ export const DropdownSelect: React.FC<DropdownSelectProps> = ({
               <Text style={[typography.subtitle1, { color: colors.textPrimary, fontWeight: '800' }]}>
                 {modalTitle || label || 'Select Option'}
               </Text>
-              <Pressable onPress={() => setOpen(false)} hitSlop={10}>
+              <Pressable onPress={handleClose} hitSlop={10}>
                 <X size={20} color={colors.textSecondary} />
               </Pressable>
             </View>
 
-            <ScrollView style={styles.optionsScroll} showsVerticalScrollIndicator>
-              {mergedOptions.map((opt) => {
-                const isSelected =
-                  opt.value.toLowerCase() === String(value || '').trim().toLowerCase();
-                return (
-                  <Pressable
-                    key={opt.value}
-                    onPress={() => {
-                      triggerHaptic.selection();
-                      onSelect(opt.value);
-                      setOpen(false);
-                    }}
-                    style={[
-                      styles.optionRow,
-                      {
-                        backgroundColor: isSelected ? colors.primary + '14' : 'transparent',
-                        borderColor: isSelected ? colors.primary + '55' : colors.border,
-                        borderRadius: borderRadius.md,
-                      },
-                    ]}
-                  >
-                    <View style={{ flex: 1 }}>
-                      <Text
-                        style={[
-                          typography.body2,
-                          {
-                            color: isSelected ? colors.primary : colors.textPrimary,
-                            fontWeight: isSelected ? '700' : '600',
-                          },
-                        ]}
-                      >
-                        {opt.label}
-                      </Text>
-                      {opt.subtitle ? (
+            {searchable && (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  marginHorizontal: 12,
+                  marginTop: 10,
+                  marginBottom: 4,
+                  backgroundColor: colors.inputBg,
+                  borderColor: colors.inputBorder,
+                  borderWidth: 1,
+                  borderRadius: borderRadius.md,
+                }}
+              >
+                <Search size={15} color={colors.textTertiary} />
+                <TextInput
+                  value={searchQuery}
+                  onChangeText={setSearchQuery}
+                  placeholder={searchPlaceholder}
+                  placeholderTextColor={colors.textTertiary}
+                  style={[
+                    typography.body2,
+                    { flex: 1, color: colors.textPrimary, paddingVertical: 0 },
+                  ]}
+                  autoCorrect={false}
+                />
+                {searchQuery.length > 0 && (
+                  <Pressable onPress={() => setSearchQuery('')} hitSlop={8}>
+                    <X size={15} color={colors.textSecondary} />
+                  </Pressable>
+                )}
+              </View>
+            )}
+
+            <ScrollView style={styles.optionsScroll} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
+              {filteredOptions.length === 0 ? (
+                <View style={{ paddingVertical: 24, alignItems: 'center' }}>
+                  <Text style={[typography.caption, { color: colors.textTertiary }]}>
+                    No matching options found.
+                  </Text>
+                </View>
+              ) : (
+                filteredOptions.map((opt, idx) => {
+                  const isSelected =
+                    opt.value.toLowerCase() === String(value || '').trim().toLowerCase();
+                  const prevSection = idx > 0 ? filteredOptions[idx - 1].section : undefined;
+                  const showSectionHeader = Boolean(opt.section) && opt.section !== prevSection;
+                  return (
+                    <React.Fragment key={`${opt.value}_${idx}`}>
+                      {showSectionHeader && (
                         <Text
                           style={[
                             typography.caption,
-                            { color: colors.textSecondary, marginTop: 1, fontSize: 11 },
+                            {
+                              color: colors.textSecondary,
+                              fontWeight: '800',
+                              fontSize: 10.5,
+                              letterSpacing: 0.4,
+                              marginTop: idx === 0 ? 4 : 10,
+                              marginBottom: 4,
+                              marginLeft: 4,
+                              textTransform: 'uppercase',
+                            },
                           ]}
                         >
-                          {opt.subtitle}
+                          {opt.section}
                         </Text>
-                      ) : null}
-                    </View>
-                    {isSelected ? <Check size={17} color={colors.primary} /> : null}
-                  </Pressable>
-                );
-              })}
+                      )}
+                      <Pressable
+                        onPress={() => {
+                          triggerHaptic.selection();
+                          onSelect(opt.value);
+                          handleClose();
+                        }}
+                        style={[
+                          styles.optionRow,
+                          {
+                            backgroundColor: isSelected ? colors.primary + '14' : 'transparent',
+                            borderColor: isSelected ? colors.primary + '55' : colors.border,
+                            borderRadius: borderRadius.md,
+                          },
+                        ]}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <Text
+                            style={[
+                              typography.body2,
+                              {
+                                color: isSelected ? colors.primary : colors.textPrimary,
+                                fontWeight: isSelected ? '700' : '600',
+                              },
+                            ]}
+                          >
+                            {opt.label}
+                          </Text>
+                          {opt.subtitle ? (
+                            <Text
+                              style={[
+                                typography.caption,
+                                { color: colors.textSecondary, marginTop: 1, fontSize: 11 },
+                              ]}
+                            >
+                              {opt.subtitle}
+                            </Text>
+                          ) : null}
+                        </View>
+                        {isSelected ? <Check size={17} color={colors.primary} /> : null}
+                      </Pressable>
+                    </React.Fragment>
+                  );
+                })
+              )}
             </ScrollView>
           </Pressable>
         </Pressable>

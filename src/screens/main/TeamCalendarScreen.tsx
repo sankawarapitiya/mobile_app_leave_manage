@@ -21,12 +21,14 @@ import {
   ShieldCheck,
   ChevronDown,
   ChevronUp,
+  UserCheck,
 } from 'lucide-react-native';
 import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../../theme/ThemeContext';
 import { useAuthStore } from '../../store/useAuthStore';
 import { leaveService } from '../../services/firebase/leaveService';
 import { LeaveRequest } from '../../types';
+import { StatusBadge } from '../../components/StatusBadge';
 import { formatDate, parseISODate, toISODateString } from '../../utils/dateUtils';
 import { triggerHaptic } from '../../utils/haptics';
 import { isManagerOrAdminUser, parseApproverIds } from '../../utils/userUtils';
@@ -62,9 +64,11 @@ export const TeamCalendarScreen: React.FC = () => {
   void rbacPolicy;
   const canViewEmployeeDirectory = canAccessModule('employees', 'view');
 
-  const [activeTab, setActiveTab] = useState<'departments' | 'calendar' | 'directory'>('departments');
+  const [activeTab, setActiveTab] = useState<'departments' | 'calendar' | 'workcover' | 'directory'>('departments');
+  const [workCoverScope, setWorkCoverScope] = useState<'mine' | 'all'>('mine');
   const [expandedDept, setExpandedDept] = useState<string | null>(null);
   const [teamRequests, setTeamRequests] = useState<LeaveRequest[]>([]);
+  const [allOrgRequests, setAllOrgRequests] = useState<LeaveRequest[]>([]);
   const [orgEmployees, setOrgEmployees] = useState<OrgEmployeeItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDate, setSelectedDate] = useState<string>(
@@ -76,8 +80,8 @@ export const TeamCalendarScreen: React.FC = () => {
 
   useEffect(() => {
     loadDepartments();
-    // 1. Subscribe to partition team leaves (managers see org-wide schedule)
-    const targetDept = isManagerView || userDept.toLowerCase() === 'administration' ? 'ALL' : userDept;
+    // 1. Subscribe to partition team leaves (only managers/admins see org-wide schedule; staff see only their own department)
+    const targetDept = isManagerView ? 'ALL' : userDept;
     const unsubLeaves = leaveService.subscribeToTeamLeaves(
       targetDept,
       setTeamRequests,
@@ -90,9 +94,16 @@ export const TeamCalendarScreen: React.FC = () => {
       (data) => setOrgEmployees(data || [])
     );
 
+    // 3. Subscribe to organization leave requests for Work Covered For tracking
+    const unsubAllReqs = leaveService.subscribeToAllOrgLeaveRequests(
+      currentOrgId,
+      (list) => setAllOrgRequests(list || [])
+    );
+
     return () => {
       unsubLeaves();
       unsubEmployees();
+      unsubAllReqs();
     };
   }, [userDept, isManagerView, currentOrgId, loadDepartments]);
 
@@ -199,26 +210,85 @@ export const TeamCalendarScreen: React.FC = () => {
     }
 
     const myKey = String(userDept || 'General').trim().toLowerCase();
-    return Array.from(map.values()).sort((a, b) => {
+    const sorted = Array.from(map.values()).sort((a, b) => {
       const aMine = a.name.toLowerCase() === myKey ? -1 : 0;
       const bMine = b.name.toLowerCase() === myKey ? -1 : 0;
       if (aMine !== bMine) return aMine - bMine;
       return a.name.localeCompare(b.name);
     });
-  }, [departments, orgEmployees, userDept, colors.primary]);
+
+    // Staff members only view their own department; Managers/Admins can view all departments
+    if (!isManagerView) {
+      const mine = sorted.filter((d) => d.name.toLowerCase() === myKey);
+      return mine.length > 0 ? mine : sorted.slice(0, 1);
+    }
+    return sorted;
+  }, [departments, orgEmployees, userDept, isManagerView, colors.primary]);
+
+  const visibleOrgEmployees = useMemo(() => {
+    if (isManagerView) return orgEmployees;
+    const myKey = String(userDept || 'General').trim().toLowerCase();
+    return orgEmployees.filter(
+      (emp) => String(emp.department || 'General').trim().toLowerCase() === myKey
+    );
+  }, [orgEmployees, isManagerView, userDept]);
+
+  const myCleanIds = useMemo(() => {
+    return new Set(
+      [user?.uid, user?.rawUserId, user?.fingerprintId, user?.fingerprint_id]
+        .filter(Boolean)
+        .map((v) => String(v).replace(/^emp_/, '').trim())
+    );
+  }, [user]);
+
+  // Leave requests where someone is covering duties (filtered to "Covered By Me" for staff, or switchable for managers)
+  const myWorkCoverList = useMemo(() => {
+    return (allOrgRequests || [])
+      .filter((req) => {
+        const st = String(req.status || '').toLowerCase();
+        if (st === 'rejected' || st === 'cancelled') return false;
+        const wcId = String(req.workCoverUserId || req.work_cover_user_id || '')
+          .replace(/^emp_/, '')
+          .trim();
+        return Boolean(wcId) && myCleanIds.has(wcId);
+      })
+      .sort((a, b) => String(b.startDate || '').localeCompare(String(a.startDate || '')));
+  }, [allOrgRequests, myCleanIds]);
+
+  const allTeamWorkCoverList = useMemo(() => {
+    const myKey = String(userDept || 'General').trim().toLowerCase();
+    return (allOrgRequests || [])
+      .filter((req) => {
+        const st = String(req.status || '').toLowerCase();
+        if (st === 'rejected' || st === 'cancelled') return false;
+        const hasCover = Boolean(
+          String(req.workCoverUserId || req.work_cover_user_id || req.workCoverUserName || req.work_cover_user_name || '').trim()
+        );
+        if (!hasCover) return false;
+        if (!isManagerView) {
+          return String(req.department || 'General').trim().toLowerCase() === myKey;
+        }
+        return true;
+      })
+      .sort((a, b) => String(b.startDate || '').localeCompare(String(a.startDate || '')));
+  }, [allOrgRequests, isManagerView, userDept]);
+
+  const displayedWorkCoverList = isManagerView && workCoverScope === 'all'
+    ? allTeamWorkCoverList
+    : myWorkCoverList;
 
   // Filtered employees for directory
   const filteredEmployees = useMemo(() => {
-    if (!searchQuery.trim()) return orgEmployees;
+    if (!searchQuery.trim()) return visibleOrgEmployees;
     const q = searchQuery.toLowerCase().trim();
-    return orgEmployees.filter(
+    return visibleOrgEmployees.filter(
       (emp) =>
         (emp.name && emp.name.toLowerCase().includes(q)) ||
         (emp.department && emp.department.toLowerCase().includes(q)) ||
         (emp.userId && String(emp.userId).includes(q)) ||
         (emp.employeeServiceId && emp.employeeServiceId.toLowerCase().includes(q))
     );
-  }, [orgEmployees, searchQuery]);
+  }, [visibleOrgEmployees, searchQuery]);
 
   const employeeKeyExtractor = useCallback(
     (emp: OrgEmployeeItem) => String(emp.id || emp.userId || emp.name || ''),
@@ -330,7 +400,9 @@ export const TeamCalendarScreen: React.FC = () => {
         </View>
 
         <Text style={[typography.body2, { color: colors.textSecondary, marginTop: 2 }]}>
-          {enrichedDepartments.length} departments • {orgEmployees.length} staff members
+          {isManagerView
+            ? `${enrichedDepartments.length} departments • ${visibleOrgEmployees.length} staff members`
+            : `${userDept} • ${visibleOrgEmployees.length} team ${visibleOrgEmployees.length === 1 ? 'member' : 'members'}`}
         </Text>
 
         {/* Segmented Mode Selector */}
@@ -376,7 +448,7 @@ export const TeamCalendarScreen: React.FC = () => {
                 },
               ]}
             >
-              Departments
+              {isManagerView ? 'Departments' : 'My Dept'}
             </Text>
           </Pressable>
 
@@ -416,6 +488,42 @@ export const TeamCalendarScreen: React.FC = () => {
             </Text>
           </Pressable>
 
+          <Pressable
+            onPress={() => {
+              triggerHaptic.selection();
+              setActiveTab('workcover');
+            }}
+            style={[
+              styles.segmentBtn,
+              activeTab === 'workcover' && {
+                backgroundColor: colors.card,
+                borderRadius: borderRadius.sm,
+                shadowColor: colors.shadowColor,
+                shadowOffset: { width: 0, height: 1 },
+                shadowOpacity: 0.1,
+                shadowRadius: 2,
+                elevation: 2,
+              },
+            ]}
+          >
+            <UserCheck
+              size={14}
+              color={activeTab === 'workcover' ? colors.primary : colors.textSecondary}
+            />
+            <Text
+              style={[
+                typography.subtitle2,
+                {
+                  color: activeTab === 'workcover' ? colors.primary : colors.textSecondary,
+                  fontWeight: activeTab === 'workcover' ? '700' : '500',
+                  fontSize: 12,
+                },
+              ]}
+            >
+              Cover ({isManagerView ? allTeamWorkCoverList.length : myWorkCoverList.length})
+            </Text>
+          </Pressable>
+
           {canViewEmployeeDirectory && (
             <Pressable
               onPress={() => {
@@ -449,7 +557,7 @@ export const TeamCalendarScreen: React.FC = () => {
                   },
                 ]}
               >
-                Staff ({orgEmployees.length})
+                Staff ({visibleOrgEmployees.length})
               </Text>
             </Pressable>
           )}
@@ -781,6 +889,11 @@ export const TeamCalendarScreen: React.FC = () => {
                     <Text style={[typography.caption, { color: colors.textSecondary }]}>
                       {req.isHalfDay ? 'Half-Day' : 'Full Day'} • {req.startDate} to {req.endDate}
                     </Text>
+                    {(req.workCoverUserName || req.work_cover_user_name) ? (
+                      <Text style={[typography.caption, { color: colors.primary, fontWeight: '700', marginTop: 2 }]}>
+                        Work Cover: {req.workCoverUserName || req.work_cover_user_name}
+                      </Text>
+                    ) : null}
                   </View>
 
                   <View
@@ -826,6 +939,209 @@ export const TeamCalendarScreen: React.FC = () => {
               </View>
             )}
           </View>
+        </ScrollView>
+      ) : activeTab === 'workcover' ? (
+        <ScrollView
+          contentContainerStyle={{ paddingHorizontal: 20, paddingBottom: insets.bottom + 100, gap: 12 }}
+          showsVerticalScrollIndicator={false}
+        >
+          {/* Header & Scope Filter (Managers can toggle between Covered By Me vs All Team) */}
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <View>
+              <Text style={[typography.subtitle1, { color: colors.textPrimary }]}>
+                Work Covered For
+              </Text>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                {isManagerView && workCoverScope === 'all'
+                  ? 'All active department work cover assignments'
+                  : 'Colleagues whose duties you are covering'}
+              </Text>
+            </View>
+
+            {isManagerView && (
+              <View style={{ flexDirection: 'row', gap: 6 }}>
+                <Pressable
+                  onPress={() => {
+                    triggerHaptic.selection();
+                    setWorkCoverScope('mine');
+                  }}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: borderRadius.full,
+                    backgroundColor: workCoverScope === 'mine' ? colors.primary : colors.surfaceSubtle,
+                    borderWidth: 1,
+                    borderColor: workCoverScope === 'mine' ? colors.primary : colors.border,
+                  }}
+                >
+                  <Text
+                    style={[
+                      typography.caption,
+                      {
+                        color: workCoverScope === 'mine' ? '#FFFFFF' : colors.textSecondary,
+                        fontWeight: '700',
+                      },
+                    ]}
+                  >
+                    By Me ({myWorkCoverList.length})
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    triggerHaptic.selection();
+                    setWorkCoverScope('all');
+                  }}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: borderRadius.full,
+                    backgroundColor: workCoverScope === 'all' ? colors.primary : colors.surfaceSubtle,
+                    borderWidth: 1,
+                    borderColor: workCoverScope === 'all' ? colors.primary : colors.border,
+                  }}
+                >
+                  <Text
+                    style={[
+                      typography.caption,
+                      {
+                        color: workCoverScope === 'all' ? '#FFFFFF' : colors.textSecondary,
+                        fontWeight: '700',
+                      },
+                    ]}
+                  >
+                    All Team ({allTeamWorkCoverList.length})
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+
+          {displayedWorkCoverList.length === 0 ? (
+            <View
+              style={[
+                styles.emptyDayBox,
+                {
+                  backgroundColor: colors.card,
+                  borderColor: colors.border,
+                  borderRadius: borderRadius.lg,
+                  marginTop: 6,
+                },
+              ]}
+            >
+              <UserCheck size={34} color={colors.textTertiary} />
+              <Text style={[typography.subtitle2, { color: colors.textPrimary, marginTop: 6 }]}>
+                No Work Cover Assignments
+              </Text>
+              <Text style={[typography.caption, { color: colors.textSecondary, textAlign: 'center' }]}>
+                {isManagerView && workCoverScope === 'all'
+                  ? 'No active leave requests currently have a work cover person assigned.'
+                  : 'You are not currently assigned as work cover for any colleague.'}
+              </Text>
+            </View>
+          ) : (
+            displayedWorkCoverList.map((req) => {
+              const typeConfig = palette.leaveTypes[req.leaveType];
+              const wcId = String(req.workCoverUserId || req.work_cover_user_id || '')
+                .replace(/^emp_/, '')
+                .trim();
+              const isCoveredByMe = Boolean(wcId) && myCleanIds.has(wcId);
+              const wcName = req.workCoverUserName || req.work_cover_user_name || (wcId ? `User #${wcId}` : 'Assigned');
+
+              return (
+                <View
+                  key={`wc_card_${req.id}`}
+                  style={{
+                    backgroundColor: colors.card,
+                    borderColor: isCoveredByMe ? colors.primary + '55' : colors.border,
+                    borderWidth: isCoveredByMe ? 1.5 : 1,
+                    borderRadius: borderRadius.lg,
+                    padding: 14,
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={[typography.caption, { color: colors.textTertiary, fontWeight: '700', fontSize: 10.5 }]}>
+                        WORK COVERED FOR
+                      </Text>
+                      <Text numberOfLines={1} style={[typography.subtitle1, { color: colors.textPrimary, fontWeight: '800' }]}>
+                        {req.userName}
+                      </Text>
+                      <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                        {req.department}
+                      </Text>
+                    </View>
+                    <StatusBadge status={req.status} size="sm" />
+                  </View>
+
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      backgroundColor: colors.surfaceSubtle,
+                      borderRadius: borderRadius.md,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={[typography.caption, { color: colors.textPrimary, fontWeight: '700', flex: 1 }]}>
+                      {formatDate(req.startDate)}
+                      {req.endDate && req.endDate !== req.startDate ? ` → ${formatDate(req.endDate)}` : ''}
+                      {req.isHalfDay ? ' (Half-Day)' : ''}
+                    </Text>
+                    <View
+                      style={[
+                        styles.typePill,
+                        {
+                          backgroundColor: req.leaveColor ? req.leaveColor + '20' : (typeConfig?.lightBg || colors.primaryLight),
+                          borderRadius: borderRadius.full,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          typography.caption,
+                          { color: req.leaveColor || typeConfig?.color || colors.primary, fontWeight: '700', fontSize: 11 },
+                        ]}
+                      >
+                        {req.leaveTypeName || typeConfig?.label || req.leaveType} • {req.totalDays}d
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      backgroundColor: colors.primary + '12',
+                      borderColor: colors.primary + '35',
+                      borderWidth: 1,
+                      borderRadius: borderRadius.sm,
+                      paddingHorizontal: 9,
+                      paddingVertical: 6,
+                    }}
+                  >
+                    <UserCheck size={13} color={colors.primary} />
+                    <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                      Covered By:{' '}
+                      <Text style={{ fontWeight: '800', color: colors.primary }}>
+                        {wcName}{isCoveredByMe ? ' (You)' : ''}
+                      </Text>
+                    </Text>
+                  </View>
+
+                  {req.reason ? (
+                    <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary, fontStyle: 'italic' }]}>
+                      &ldquo;{req.reason}&rdquo;
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })
+          )}
         </ScrollView>
       ) : (
         /* Staff Directory Tab (Virtualized FlatList for full staff directory) */

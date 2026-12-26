@@ -25,7 +25,7 @@ import Animated, {
 import { useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useShallow } from 'zustand/react/shallow';
-import { Bell, BellRing, ArrowRight, X, CheckCircle2, Clock } from 'lucide-react-native';
+import { Bell, BellRing, ArrowRight, X, CheckCircle2, Clock, UserCheck } from 'lucide-react-native';
 import { useTheme } from '../theme/ThemeContext';
 import { useAuthStore } from '../store/useAuthStore';
 import { leaveService } from '../services/firebase/leaveService';
@@ -37,14 +37,22 @@ import { triggerHaptic } from '../utils/haptics';
 interface ApprovalNotificationContextValue {
   actionableRequests: LeaveRequest[];
   actionableCount: number;
+  workCoverRequests: LeaveRequest[];
+  workCoverCount: number;
+  totalNotificationCount: number;
   canReceiveApprovals: boolean;
+  canReceiveNotifications: boolean;
   openNotificationModal: () => void;
 }
 
 const ApprovalNotificationContext = createContext<ApprovalNotificationContextValue>({
   actionableRequests: [],
   actionableCount: 0,
+  workCoverRequests: [],
+  workCoverCount: 0,
+  totalNotificationCount: 0,
   canReceiveApprovals: false,
+  canReceiveNotifications: false,
   openNotificationModal: () => {},
 });
 
@@ -56,6 +64,7 @@ interface ToastBannerData {
   subtitle: string;
   stageLabel: string;
   isStage2: boolean;
+  kind?: 'approval' | 'work_cover';
 }
 
 function playWebNotificationCue(title: string, body: string) {
@@ -134,10 +143,9 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
 
   void rbacPolicy;
   const canManageLeaves = canAccessModule('leave_requests', 'manage');
+  const canReceiveNotifications = Boolean(isAuthenticated && !isVersionLocked && user);
   const canReceiveApprovals = Boolean(
-    isAuthenticated &&
-      !isVersionLocked &&
-      user &&
+    canReceiveNotifications &&
       (canManageLeaves || approverInfo.isApprover || isManagerOrAdminUser(user))
   );
 
@@ -153,7 +161,7 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
   const targetOrg = user?.orgId || currentOrgId;
 
   useEffect(() => {
-    if (!canReceiveApprovals || !user?.uid) {
+    if (!canReceiveNotifications || !user?.uid) {
       setOrgRequests([]);
       seenKeysRef.current = null;
       activeUserKeyRef.current = '';
@@ -167,7 +175,7 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
     return () => {
       unsub();
     };
-  }, [canReceiveApprovals, user?.uid, targetOrg, loadDepartments]);
+  }, [canReceiveNotifications, user?.uid, targetOrg, loadDepartments]);
 
   const actionableRequests = useMemo(() => {
     if (!canReceiveApprovals || !user) return [];
@@ -181,6 +189,39 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
       })
     );
   }, [canReceiveApprovals, user, orgRequests, departments, approverInfo, canManageLeaves]);
+
+  // Active leave requests where the current user is nominated as the Work Cover Person
+  const workCoverRequests = useMemo(() => {
+    if (!canReceiveNotifications || !user) return [];
+    const myCleanIds = new Set(
+      [user.uid, user.rawUserId, user.fingerprintId, user.fingerprint_id]
+        .filter(Boolean)
+        .map((v) => String(v).replace(/^emp_/, '').trim())
+    );
+    if (myCleanIds.size === 0) return [];
+
+    const now = new Date();
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+    return orgRequests.filter((req) => {
+      const wcId = String(req.workCoverUserId || req.work_cover_user_id || '')
+        .replace(/^emp_/, '')
+        .trim();
+      if (!wcId || !myCleanIds.has(wcId)) return false;
+
+      const applicantId = String(req.fingerprintId || req.rawUserId || req.userId || '')
+        .replace(/^emp_/, '')
+        .trim();
+      if (applicantId && myCleanIds.has(applicantId)) return false;
+
+      const st = String(req.status || '').toLowerCase();
+      if (st === 'rejected' || st === 'cancelled') return false;
+      if (st === 'approved' && req.endDate && req.endDate < todayStr) return false;
+      return true;
+    });
+  }, [canReceiveNotifications, user, orgRequests]);
+
+  const totalNotificationCount = actionableRequests.length + workCoverRequests.length;
 
   const dismissToast = useCallback(() => {
     if (hideTimerRef.current) {
@@ -204,9 +245,9 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
     [translateY]
   );
 
-  // Detect newly arriving Stage 1 Approval or Stage 2 Confirmation requests in real time
+  // Detect newly arriving Stage 1/2 Approval requests and Work Cover nominations in real time
   useEffect(() => {
-    if (!canReceiveApprovals || !user?.uid) return;
+    if (!canReceiveNotifications || !user?.uid) return;
 
     const userSessionKey = `${user.uid}__${targetOrg}`;
     if (activeUserKeyRef.current !== userSessionKey) {
@@ -214,11 +255,14 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
       seenKeysRef.current = null;
     }
 
-    const currentKeys = new Set(actionableRequests.map((r) => `${r.id}__${r.status}`));
+    const currentKeys = new Set<string>([
+      ...actionableRequests.map((r) => `apr__${r.id}__${r.status}`),
+      ...workCoverRequests.map((r) => `wc__${r.id}__${r.status}`),
+    ]);
 
-    // Initial snapshot after login: seed seen keys and notify summary if pending requests await review
+    // Initial snapshot after login: seed seen keys and notify summary if pending items exist
     if (seenKeysRef.current === null) {
-      if (orgRequests.length === 0 && actionableRequests.length === 0) {
+      if (orgRequests.length === 0 && totalNotificationCount === 0) {
         return; // Wait for initial Firestore snapshot
       }
       seenKeysRef.current = currentKeys;
@@ -241,6 +285,24 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
                 : `Latest: ${latest.userName} (${latest.department})`,
             subtitle: `${latest.leaveTypeName || 'Leave'} • ${latest.totalDays} day(s) (${latest.startDate})`,
             isStage2: isS2,
+            kind: 'approval',
+          },
+          6500
+        );
+      } else if (workCoverRequests.length > 0) {
+        const latest = workCoverRequests[0];
+        triggerHaptic.selection();
+        showBannerToast(
+          {
+            id: `wc__${latest.id}__init`,
+            stageLabel:
+              workCoverRequests.length === 1
+                ? 'WORK COVER ASSIGNMENT'
+                : `${workCoverRequests.length} WORK COVER ASSIGNMENTS`,
+            title: `${latest.userName} • ${latest.department}`,
+            subtitle: `Covering ${latest.leaveTypeName || 'Leave'} • ${latest.totalDays} day(s) (${latest.startDate})`,
+            isStage2: true,
+            kind: 'work_cover',
           },
           6500
         );
@@ -248,16 +310,18 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
       return;
     }
 
-    // Subsequent live snapshots: check for brand-new Stage 1 or newly-forwarded Stage 2 requests!
-    const newlyArrived = actionableRequests.filter(
-      (r) => !seenKeysRef.current!.has(`${r.id}__${r.status}`)
+    // Subsequent live snapshots: check for brand-new approvals or work cover requests
+    const newlyArrivedApprovals = actionableRequests.filter(
+      (r) => !seenKeysRef.current!.has(`apr__${r.id}__${r.status}`)
+    );
+    const newlyArrivedWorkCovers = workCoverRequests.filter(
+      (r) => !seenKeysRef.current!.has(`wc__${r.id}__${r.status}`)
     );
 
-    // Update seen set to current actionable keys (so if a request transitions pending -> awaiting_confirmation, Stage 2 triggers fresh!)
     seenKeysRef.current = currentKeys;
 
-    if (newlyArrived.length > 0) {
-      const newest = newlyArrived[0];
+    if (newlyArrivedApprovals.length > 0) {
+      const newest = newlyArrivedApprovals[0];
       const isS2 = newest.status === 'awaiting_confirmation';
       const stageHeading = isS2
         ? 'Stage 2 Confirmation Request'
@@ -273,18 +337,37 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
           title: `${newest.userName} • ${newest.department}`,
           subtitle: `${newest.leaveTypeName || 'Leave'} • ${newest.totalDays} day(s) (${newest.startDate})`,
           isStage2: isS2,
+          kind: 'approval',
+        },
+        8500
+      );
+    } else if (newlyArrivedWorkCovers.length > 0) {
+      const newest = newlyArrivedWorkCovers[0];
+      const heading = 'New Work Cover Request';
+      const bodySummary = `${newest.userName} (${newest.department}) nominated you as Work Cover for ${newest.leaveTypeName || 'Leave'} (${newest.startDate} to ${newest.endDate})`;
+
+      triggerHaptic.warning();
+      playWebNotificationCue(heading, bodySummary);
+      showBannerToast(
+        {
+          id: `wc__${newest.id}__${newest.status}`,
+          stageLabel: 'WORK COVER REQUEST',
+          title: `${newest.userName} • ${newest.department}`,
+          subtitle: `Covering ${newest.leaveTypeName || 'Leave'} • ${newest.totalDays}d (${newest.startDate})`,
+          isStage2: true,
+          kind: 'work_cover',
         },
         8500
       );
     }
-  }, [actionableRequests, orgRequests.length, canReceiveApprovals, user?.uid, targetOrg, showBannerToast]);
+  }, [actionableRequests, workCoverRequests, totalNotificationCount, orgRequests.length, canReceiveNotifications, user?.uid, targetOrg, showBannerToast]);
 
-  // Auto-dismiss banner immediately if the user just approved/confirmed the last request in their queue!
+  // Auto-dismiss banner immediately if all notifications are cleared
   useEffect(() => {
-    if (toast && actionableRequests.length === 0) {
+    if (toast && totalNotificationCount === 0) {
       dismissToast();
     }
-  }, [actionableRequests.length, toast, dismissToast]);
+  }, [totalNotificationCount, toast, dismissToast]);
 
   const navigateToApprovalsQueue = useCallback(() => {
     triggerHaptic.selection();
@@ -305,13 +388,17 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
     () => ({
       actionableRequests,
       actionableCount: actionableRequests.length,
+      workCoverRequests,
+      workCoverCount: workCoverRequests.length,
+      totalNotificationCount,
       canReceiveApprovals,
+      canReceiveNotifications,
       openNotificationModal: () => {
         triggerHaptic.selection();
         setModalVisible(true);
       },
     }),
-    [actionableRequests, canReceiveApprovals]
+    [actionableRequests, workCoverRequests, totalNotificationCount, canReceiveApprovals, canReceiveNotifications]
   );
 
   return (
@@ -331,7 +418,14 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
             ]}
           >
             <Pressable
-              onPress={navigateToApprovalsQueue}
+              onPress={() => {
+                if (toast.kind === 'work_cover') {
+                  dismissToast();
+                  setModalVisible(true);
+                } else {
+                  navigateToApprovalsQueue();
+                }
+              }}
               style={[
                 styles.toastCard,
                 {
@@ -399,7 +493,9 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
                     },
                   ]}
                 >
-                  <Text style={styles.reviewPillText}>Review</Text>
+                  <Text style={styles.reviewPillText}>
+                    {toast.kind === 'work_cover' ? 'View' : 'Review'}
+                  </Text>
                   <ArrowRight size={11} color="#FFFFFF" />
                 </View>
                 <Pressable
@@ -440,7 +536,7 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                   <Bell size={18} color={colors.primary} />
                   <Text style={[typography.h3, { color: colors.textPrimary }]}>
-                    Approval Notifications ({actionableRequests.length})
+                    Notifications ({totalNotificationCount})
                   </Text>
                 </View>
                 <Pressable onPress={() => setModalVisible(false)} hitSlop={8}>
@@ -448,7 +544,7 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
                 </Pressable>
               </View>
 
-              {actionableRequests.length === 0 ? (
+              {totalNotificationCount === 0 ? (
                 <View style={styles.emptyBox}>
                   <CheckCircle2 size={38} color={colors.success} />
                   <Text style={[typography.subtitle1, { color: colors.textPrimary, marginTop: 10 }]}>
@@ -460,14 +556,71 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
                       { color: colors.textSecondary, textAlign: 'center', marginTop: 4 },
                     ]}
                   >
-                    You have no pending leave approval or confirmation requests right now.
+                    You have no pending leave approvals or work cover requests right now.
                   </Text>
                 </View>
               ) : (
                 <>
-                  <ScrollView style={{ maxHeight: 340 }} contentContainerStyle={{ gap: 8, paddingVertical: 6 }}>
+                  <ScrollView style={{ maxHeight: 360 }} contentContainerStyle={{ gap: 8, paddingVertical: 6 }}>
+                    {workCoverRequests.map((req) => (
+                      <View
+                        key={`wc_${req.id}`}
+                        style={[
+                          styles.notifItem,
+                          {
+                            backgroundColor: colors.surfaceSubtle,
+                            borderColor: colors.primary + '55',
+                            borderRadius: borderRadius.md,
+                          },
+                        ]}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <View
+                              style={[
+                                styles.stageTag,
+                                {
+                                  backgroundColor: colors.primary,
+                                  borderRadius: borderRadius.xs,
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                },
+                              ]}
+                            >
+                              <UserCheck size={10} color="#FFFFFF" />
+                              <Text style={styles.stageTagText}>WORK COVER</Text>
+                            </View>
+                            <Text
+                              numberOfLines={1}
+                              style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}
+                            >
+                              {req.department} • {String(req.status || 'pending').replace('_', ' ').toUpperCase()}
+                            </Text>
+                          </View>
+
+                          <Text
+                            numberOfLines={1}
+                            style={[typography.subtitle2, { color: colors.textPrimary, fontWeight: '800' }]}
+                          >
+                            Covering for {req.userName}
+                          </Text>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                            <Clock size={11} color={colors.textTertiary} />
+                            <Text
+                              numberOfLines={1}
+                              style={[typography.caption, { color: colors.textSecondary }]}
+                            >
+                              {req.leaveTypeName} • {req.totalDays}d ({req.startDate} → {req.endDate})
+                            </Text>
+                          </View>
+                        </View>
+                      </View>
+                    ))}
+
                     {actionableRequests.map((req) => {
                       const isS2 = req.status === 'awaiting_confirmation';
+                      const wcName = req.workCoverUserName || req.work_cover_user_name;
                       return (
                         <Pressable
                           key={req.id}
@@ -519,6 +672,14 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
                                 {req.leaveTypeName} • {req.totalDays}d ({req.startDate})
                               </Text>
                             </View>
+                            {wcName ? (
+                              <Text
+                                numberOfLines={1}
+                                style={[typography.caption, { color: colors.primary, fontWeight: '700', fontSize: 11 }]}
+                              >
+                                Work Cover: {wcName}
+                              </Text>
+                            ) : null}
                           </View>
 
                           <ArrowRight size={16} color={colors.primary} />
@@ -527,20 +688,22 @@ export const ApprovalNotificationProvider: React.FC<{ children: React.ReactNode 
                     })}
                   </ScrollView>
 
-                  <Pressable
-                    onPress={navigateToApprovalsQueue}
-                    style={[
-                      styles.openQueueBtn,
-                      {
-                        backgroundColor: colors.primary,
-                        borderRadius: borderRadius.md,
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.button, { color: '#FFFFFF' }]}>
-                      Open Approval Queue ({actionableRequests.length})
-                    </Text>
-                  </Pressable>
+                  {actionableRequests.length > 0 && (
+                    <Pressable
+                      onPress={navigateToApprovalsQueue}
+                      style={[
+                        styles.openQueueBtn,
+                        {
+                          backgroundColor: colors.primary,
+                          borderRadius: borderRadius.md,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.button, { color: '#FFFFFF' }]}>
+                        Open Approval Queue ({actionableRequests.length})
+                      </Text>
+                    </Pressable>
+                  )}
                 </>
               )}
             </Pressable>
