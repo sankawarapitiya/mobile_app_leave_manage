@@ -22,7 +22,6 @@ import {
   PlayCircle,
   ChevronRight,
   RefreshCw,
-  UploadCloud,
   HardDrive,
   DownloadCloud,
   FolderDown,
@@ -43,7 +42,6 @@ import {
   CURRENT_VERSION_CODE,
 } from '../../services/updateService';
 import { AppUpdateModal } from '../../components/AppUpdateModal';
-import { PublishUpdateModal } from '../../components/PublishUpdateModal';
 
 export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
@@ -55,7 +53,6 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
     currentOrgId,
     currentOrgName,
     rbacPolicy,
-    canAccessModule,
     requestReplayIntro,
   } = useAuthStore(
     useShallow((s) => ({
@@ -64,7 +61,6 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
       currentOrgId: s.currentOrgId,
       currentOrgName: s.currentOrgName,
       rbacPolicy: s.rbacPolicy,
-      canAccessModule: s.canAccessModule,
       requestReplayIntro: s.requestReplayIntro,
     }))
   );
@@ -76,7 +72,6 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
   const [oneClickUpdating, setOneClickUpdating] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
-  const [showPublishModal, setShowPublishModal] = useState(false);
   const [updateStatusMsg, setUpdateStatusMsg] = useState<{
     type: 'latest' | 'available' | 'error';
     text: string;
@@ -581,33 +576,7 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
               </View>
             )}
 
-            {/* System Settings / Releases RBAC Guard: Option to publish a new APK link */}
-            {canAccessModule('api_settings', 'manage') && (
-              <Pressable
-                onPress={() => {
-                  triggerHaptic.selection();
-                  setShowPublishModal(true);
-                }}
-                style={[
-                  styles.publishUpdateBtn,
-                  {
-                    backgroundColor: colors.surfaceSubtle,
-                    borderColor: colors.border,
-                    borderRadius: borderRadius.sm,
-                  },
-                ]}
-              >
-                <UploadCloud size={16} color={colors.primary} />
-                <Text
-                  style={[
-                    typography.caption,
-                    { color: colors.textPrimary, fontWeight: '700' },
-                  ]}
-                >
-                  Publish New APK Update (Google Drive)
-                </Text>
-              </Pressable>
-            )}
+            {/* SECURITY: publishing updates from the app was removed; use scripts/publish-app-update.js (Admin SDK). */}
           </View>
         </View>
 
@@ -722,17 +691,6 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
         visible={showUpdateModal}
         updateInfo={updateInfo}
         onClose={() => setShowUpdateModal(false)}
-      />
-
-      {/* Manager Publish Update Modal */}
-      <PublishUpdateModal
-        visible={showPublishModal}
-        orgId={currentOrgId || user?.orgId || ''}
-        adminEmail={user?.email}
-        onClose={() => setShowPublishModal(false)}
-        onSuccess={() => {
-          handleCheckUpdate();
-        }}
       />
     </View>
   );

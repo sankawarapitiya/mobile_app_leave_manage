@@ -245,6 +245,10 @@ flowchart TD
   - **Employee Leave Balances**: Yearly roll-forward and manual adjustments with instant single-employee sync to Firestore.
   - **Leave Policies & Categories**: Configure **Work Cover Person Policy** (`Optional` / `Mandatory` / `Not Required`) per Leave Type and **Push to Cloud**.
 - **Categorized System Settings**: Organized into 5 tabbed categories (**User Management & Security**, **Cloud Settings**, **Licensing & Organization**, **System Monitoring & Updates**, **Backup, Maintenance & Reset**) plus **View All**.
+- **Backup & Zero-Loss Restore**:
+  - **Full Backup**: Use **System Settings → Backup, Maintenance & Reset → System Backup & Snapshots** (`VACUUM INTO` live SQLite snapshot in `data/backups/attendance_backup_*.db`) and keep an off-machine copy of that `.db` file plus `data/credentials/firebase-service-account.json` (and `data/archives/` if cold-storage archiving is used).
+  - **Zero-Loss Restore**: Stop `node server.js` → replace `data/attendance.db` with the backup `.db` → delete old `data/attendance.db-wal` and `data/attendance.db-shm` → restart `node server.js`.
+  - **Note on Cloud Restore / JSON Export**: One-click **Restore from Firestore** restores settings, license, shifts, holidays, leave policies, employees, system users, and attendance from `fromDate` (it does **not** restore `leave_requests`, `leave_balances`, `departments`/approvers, `terminals`, or `employee_groups`). JSON export only covers 5 core tables and has no restore endpoint.
 
 ## 5. Quick Troubleshooting
 

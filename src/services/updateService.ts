@@ -20,9 +20,9 @@ export interface DownloadAndInstallResult {
 
 // Authoritative app version reading directly from app.json first so Web & Native stay strictly aligned
 export const CURRENT_APP_VERSION: string =
-  appConfig?.expo?.version || Constants?.expoConfig?.version || '1.0.6';
+  appConfig?.expo?.version || Constants?.expoConfig?.version || '1.0.7';
 export const CURRENT_VERSION_CODE: number =
-  Number(appConfig?.expo?.android?.versionCode ?? Constants?.expoConfig?.android?.versionCode ?? 7);
+  Number(appConfig?.expo?.android?.versionCode ?? Constants?.expoConfig?.android?.versionCode ?? 8);
 
 // Strict runtime version gate state: blocks all database queries/mutations when installed version < latest version
 let _versionGateBlocked = false;
@@ -58,6 +58,29 @@ export async function assertClientIsLatestVersion(orgId?: string): Promise<void>
 
 export const DEFAULT_ORG_ID =
   process.env.EXPO_PUBLIC_DEFAULT_ORG_ID || 'DSOFFICE_LUNUGAMWEHERA';
+
+/**
+ * SECURITY: only HTTPS links on these hosts may be opened/downloaded as an app update.
+ * Protects against a tampered update record pointing phones at an attacker's server.
+ */
+const TRUSTED_UPDATE_HOSTS = [
+  'drive.google.com',
+  'drive.usercontent.google.com',
+  'docs.google.com',
+  'expo.dev',
+  'github.com',
+  'objects.githubusercontent.com',
+];
+
+export function isTrustedUpdateUrl(raw: string): boolean {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'https:') return false;
+    return TRUSTED_UPDATE_HOSTS.some((h) => u.hostname === h || u.hostname.endsWith('.' + h));
+  } catch {
+    return false;
+  }
+}
 
 export const DEFAULT_RELEASES_FOLDER_NAME = 'AttendanceApp_Releases';
 export const DEFAULT_RELEASES_FOLDER_SEARCH_URL =
@@ -362,6 +385,10 @@ export async function publishAppUpdate(
 export async function openGoogleDriveUpdate(url: string, preferDirect = true): Promise<boolean> {
   const cleanUrl = String(url || '').trim();
   if (!cleanUrl) return false;
+  if (!isTrustedUpdateUrl(cleanUrl)) {
+    console.warn('[updateService] Blocked untrusted update URL.');
+    return false;
+  }
 
   const driveInfo = parseGoogleDriveLink(cleanUrl);
   const targetUrl = preferDirect && driveInfo.directDownloadUrl ? driveInfo.directDownloadUrl : driveInfo.webPreviewUrl || cleanUrl;
@@ -443,6 +470,14 @@ export async function downloadAndInstallApk(
     return {
       success: false,
       error: 'Download URL is empty.',
+      actionTaken: 'failed',
+    };
+  }
+
+  if (!isTrustedUpdateUrl(cleanUrl)) {
+    return {
+      success: false,
+      error: 'Blocked: the update link is not from a trusted host. Contact your administrator.',
       actionTaken: 'failed',
     };
   }

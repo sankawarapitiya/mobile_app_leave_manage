@@ -2,7 +2,7 @@
   "expo": {
     "name": "Attendance & Leave",
     "slug": "mobile_app_leave_manage",
-    "version": "1.0.6",
+    "version": "1.0.7",
     "orientation": "portrait",
     "icon": "./assets/app-icon.png",
     "userInterfaceStyle": "light",
@@ -16,7 +16,7 @@
     },
     "android": {
       "package": "com.sankawarapitiya.mobileappleavemanage",
-      "versionCode": 7,
+      "versionCode": 8,
       "adaptiveIcon": {
         "foregroundImage": "./assets/app-icon.png",
         "backgroundColor": "#0F172A"

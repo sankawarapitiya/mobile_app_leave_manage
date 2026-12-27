@@ -701,6 +701,12 @@ export const authService = {
             (hasPlainSecret && password === storedSecret);
 
           if (!isPasswordValid) {
+            // Web-console accounts store a one-way hash that the app cannot verify (by design).
+            if (!storedSecret || storedSecret.startsWith('$')) {
+              throw new AuthValidationError(
+                'This administrator account must sign in with your Employee ID and PIN, or use the web console.'
+              );
+            }
             throw new AuthValidationError('Incorrect password for system account.');
           }
 
