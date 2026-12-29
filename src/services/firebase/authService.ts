@@ -33,6 +33,7 @@ import {
 import { MOCK_USERS } from '../mock/mockData';
 import {
   DEFAULT_SHIFT_CONFIG,
+  HolidayEntry,
   WorkingShiftConfig,
   MonthlyShiftCounters,
   normalizeShiftConfig,
@@ -42,6 +43,8 @@ import {
 // Short-lived cache of organization working shifts so pull-to-refresh picks up shift changes promptly
 const ORG_SHIFTS_CACHE_TTL_MS = 60_000;
 const orgShiftsListCache: Record<string, { fetchedAt: number; shifts: { docId: string; data: Record<string, any> }[] }> = {};
+const orgHolidaysCache: Record<string, { fetchedAt: number; holidays: HolidayEntry[] }> = {};
+const orgEmpShiftIdCache: Record<string, { fetchedAt: number; byUserId: Record<string, string> }> = {};
 
 export const DEFAULT_ORG_ID =
   process.env.EXPO_PUBLIC_DEFAULT_ORG_ID || 'DSOFFICE_LUNUGAMWEHERA';
@@ -408,12 +411,120 @@ export const authService = {
   },
 
   /**
+   * Fetch organization holidays from `organizations/{orgId}/holidays` (cached 60s)
+   * so weekend/holiday attendance classification matches Web shiftEngine.js.
+   */
+  fetchOrgHolidays: async (orgId: string): Promise<HolidayEntry[]> => {
+    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim().toUpperCase();
+    if (!isFirebaseConfigured || !db) return [];
+
+    try {
+      const now = Date.now();
+      const cached = orgHolidaysCache[cleanOrg];
+      if (cached && now - cached.fetchedAt < ORG_SHIFTS_CACHE_TTL_MS) {
+        return cached.holidays;
+      }
+
+      const snap = await getDocs(collection(db, 'organizations', cleanOrg, 'holidays'));
+      const holidays: HolidayEntry[] = [];
+      snap.docs.forEach((d) => {
+        const data = d.data() || {};
+        const hDate = String(data.holidayDate || data.holiday_date || data.date || '').slice(0, 10);
+        if (!hDate) return;
+        holidays.push({
+          holidayDate: hDate,
+          name: String(data.name || 'Holiday'),
+          isRecurring: Boolean(data.isRecurring ?? data.is_recurring),
+          holidayType: data.holidayType || data.holiday_type || undefined,
+        });
+      });
+
+      orgHolidaysCache[cleanOrg] = { fetchedAt: now, holidays };
+      return holidays;
+    } catch {
+      return [];
+    }
+  },
+
+  /**
+   * Fetch a map of `userId -> WorkingShiftConfig` for multi-employee (Admin/Manager) views
+   * so every employee's attendance is evaluated against their own assigned shift.
+   */
+  fetchEmployeeShiftMap: async (
+    orgId: string
+  ): Promise<Record<string, WorkingShiftConfig>> => {
+    const cleanOrg = (orgId || DEFAULT_ORG_ID).trim().toUpperCase();
+    if (!isFirebaseConfigured || !db) return {};
+
+    try {
+      const now = Date.now();
+      let shiftsCached = orgShiftsListCache[cleanOrg];
+      if (!shiftsCached || now - shiftsCached.fetchedAt > ORG_SHIFTS_CACHE_TTL_MS) {
+        const snap = await getDocs(collection(db, 'organizations', cleanOrg, 'working_shifts'));
+        shiftsCached = {
+          fetchedAt: now,
+          shifts: snap.docs.map((d) => ({ docId: d.id, data: d.data() || {} })),
+        };
+        orgShiftsListCache[cleanOrg] = shiftsCached;
+      }
+      if (shiftsCached.shifts.length === 0) return {};
+
+      let empCached = orgEmpShiftIdCache[cleanOrg];
+      if (!empCached || now - empCached.fetchedAt > ORG_SHIFTS_CACHE_TTL_MS) {
+        const empSnap = await getDocs(collection(db, 'organizations', cleanOrg, 'employees'));
+        const byUserId: Record<string, string> = {};
+        empSnap.docs.forEach((d) => {
+          const data = d.data() || {};
+          const rawShiftId = data.shiftId ?? data.shift_id;
+          if (rawShiftId === undefined || rawShiftId === null || String(rawShiftId).trim() === '') return;
+          const sid = String(rawShiftId).trim();
+          const uid1 = String(data.rawUserId || data.userId || d.id).replace(/^emp_/, '').trim();
+          if (uid1) byUserId[uid1] = sid;
+          byUserId[d.id] = sid;
+        });
+        empCached = { fetchedAt: now, byUserId };
+        orgEmpShiftIdCache[cleanOrg] = empCached;
+      }
+
+      const resolveShiftById = (sid: string): WorkingShiftConfig | null => {
+        const match = shiftsCached!.shifts.find(({ docId, data }) => {
+          const ids = [
+            docId,
+            docId.replace(/^shift_/, ''),
+            data.id !== undefined ? String(data.id) : '',
+            data.shiftId !== undefined ? String(data.shiftId) : '',
+            data.shift_id !== undefined ? String(data.shift_id) : '',
+          ].filter(Boolean);
+          return ids.includes(sid) || ids.includes(`shift_${sid}`);
+        });
+        return match ? normalizeShiftConfig({ id: match.docId.replace(/^shift_/, ''), ...match.data }) : null;
+      };
+
+      const resolvedMap: Record<string, WorkingShiftConfig> = {};
+      const memoByShiftId: Record<string, WorkingShiftConfig | null> = {};
+      for (const [uid, sid] of Object.entries(empCached.byUserId)) {
+        if (!(sid in memoByShiftId)) {
+          memoByShiftId[sid] = resolveShiftById(sid);
+        }
+        if (memoByShiftId[sid]) {
+          resolvedMap[uid] = memoByShiftId[sid]!;
+        }
+      }
+      return resolvedMap;
+    } catch {
+      return {};
+    }
+  },
+
+  /**
    * Synchronously build Daily Biometric Attendance Summary from already-fetched punches
    */
   buildDailyAttendanceSummary: (
     punches: AttendanceRecord[],
     userId: string,
-    shiftConfig: WorkingShiftConfig = DEFAULT_SHIFT_CONFIG
+    shiftConfig: WorkingShiftConfig = DEFAULT_SHIFT_CONFIG,
+    holidays: HolidayEntry[] = [],
+    employeeShiftMap?: Record<string, WorkingShiftConfig>
   ): DailyAttendanceSummary[] => {
     try {
       if (!punches || punches.length === 0) return [];
@@ -431,11 +542,12 @@ export const authService = {
 
       const dailySummaries: DailyAttendanceSummary[] = [];
 
-      // Process chronologically so monthly Grace & Short Leave quotas match attendance_system shiftEngine.js
+      // Process strictly chronologically (date ASC) so monthly Grace & Short Leave quotas match Web shiftEngine.js
       const sortedDayEntries = Object.entries(userDateMap).sort(([kA], [kB]) => {
-        const dateA = kA.split('___')[1] || '';
-        const dateB = kB.split('___')[1] || '';
-        return dateA.localeCompare(dateB);
+        const dateA = kA.split('___')[0] || '';
+        const dateB = kB.split('___')[0] || '';
+        if (dateA !== dateB) return dateA.localeCompare(dateB);
+        return kA.localeCompare(kB);
       });
 
       const monthlyCounters: Record<string, MonthlyShiftCounters> = {};
@@ -454,12 +566,19 @@ export const authService = {
           monthlyCounters[monthKey] = { graceUsed: 0, shortLeaveUsed: 0 };
         }
 
+        // Resolve per-employee shift in multi-employee (Admin/Manager) views
+        const cleanEmpId = String(firstPunch.userId || '').replace(/^emp_/, '').trim();
+        const effectiveShift =
+          (isAdminOrManager && employeeShiftMap && (employeeShiftMap[cleanEmpId] || employeeShiftMap[firstPunch.userId])) ||
+          shiftConfig;
+
         const evalResult = evaluateDailyAttendance(
           checkInTime,
           lastPunch && lastPunch.punchTime ? checkOutTime : null,
           dayPunches.length,
-          shiftConfig,
-          monthlyCounters[monthKey]
+          effectiveShift,
+          monthlyCounters[monthKey],
+          { dateStr: date, holidays }
         );
 
         const dateParts = date.split('-').map(Number);

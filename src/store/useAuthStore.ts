@@ -419,11 +419,19 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         getUserBiometricId(user) ||
         (isManagerOrAdminUser(user) ? 'admin' : user.uid.replace('emp_', ''));
 
-      const [punches, shiftConfig] = await Promise.all([
+      const [punches, shiftConfig, holidays, employeeShiftMap] = await Promise.all([
         authService.fetchRecentPunches(orgId, userId, { throwOnError: true }),
         authService.fetchOrgShiftConfig(orgId, userId),
+        authService.fetchOrgHolidays(orgId),
+        userId === 'admin' ? authService.fetchEmployeeShiftMap(orgId) : Promise.resolve(undefined),
       ]);
-      const dailySummaries = authService.buildDailyAttendanceSummary(punches, userId, shiftConfig);
+      const dailySummaries = authService.buildDailyAttendanceSummary(
+        punches,
+        userId,
+        shiftConfig,
+        holidays,
+        employeeShiftMap
+      );
       set({ recentPunches: punches, dailyAttendance: dailySummaries, workingShift: shiftConfig, syncError: null });
     } catch (err: any) {
       console.warn('[useAuthStore] loadRecentPunches error:', err);
