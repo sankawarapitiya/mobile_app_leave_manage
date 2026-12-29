@@ -322,7 +322,7 @@ export const TeamCalendarScreen: React.FC = () => {
             <Text style={[typography.caption, { color: colors.textSecondary }]}>
               {emp.department || 'General'}
             </Text>
-            {emp.employeeServiceId && (
+            {Boolean(emp.employeeServiceId) && (
               <Text style={[typography.caption, { color: colors.primary, fontWeight: '600' }]}>
                 • {emp.employeeServiceId}
               </Text>

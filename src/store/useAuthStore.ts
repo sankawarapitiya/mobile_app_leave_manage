@@ -23,6 +23,10 @@ import {
   subscribeToVersionGate,
 } from '../services/updateService';
 import {
+  stopAllLocationTracking,
+  subscribeToUserLocationDirective,
+} from '../services/locationTrackingService';
+import {
   getUserBiometricId,
   isManagerOrAdminUser,
   parseApproverIds,
@@ -50,6 +54,8 @@ let subscribedDepartmentsOrgId: string | null = null;
 let unsubscribeRbacPolicy: (() => void) | null = null;
 let unsubscribeVersionGate: (() => void) | null = null;
 let subscribedVersionOrgId: string | null = null;
+let unsubscribeLocationDirective: (() => void) | null = null;
+let subscribedLocationKey: string | null = null;
 
 function disconnectAllStoreListeners() {
   if (unsubscribeMobileUsers) {
@@ -65,6 +71,11 @@ function disconnectAllStoreListeners() {
   if (unsubscribeRbacPolicy) {
     unsubscribeRbacPolicy();
     unsubscribeRbacPolicy = null;
+  }
+  if (unsubscribeLocationDirective) {
+    unsubscribeLocationDirective();
+    unsubscribeLocationDirective = null;
+    subscribedLocationKey = null;
   }
 }
 
@@ -135,6 +146,7 @@ interface AuthState {
   initialize: () => Promise<void>;
   recheckVersionGate: () => Promise<void>;
   loadDepartments: (force?: boolean) => void;
+  startLocationDirectiveListener: (force?: boolean) => void;
   canAccessModule: (moduleKey: RbacModuleKey, minLevel?: 'view' | 'manage') => boolean;
   login: (identifier: string, password: string, orgId?: string) => Promise<void>;
   signup: (
@@ -222,6 +234,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       if (wasLocked && get().isAuthenticated) {
         get().loadRecentPunches();
         get().loadDepartments(true);
+        get().startLocationDirectiveListener(true);
       }
     }
   },
@@ -261,6 +274,34 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     });
   },
 
+  startLocationDirectiveListener: (force = false) => {
+    if (get().isVersionLocked) return;
+    const user = get().user;
+    if (!user) return;
+    const orgId = normalizeOrgId(get().currentOrgId || user.orgId || DEFAULT_ORG_ID);
+    const key = `${orgId}:${user.uid}:${user.rawUserId || ''}`;
+    if (!force && unsubscribeLocationDirective && subscribedLocationKey === key) {
+      return;
+    }
+    if (unsubscribeLocationDirective) {
+      unsubscribeLocationDirective();
+      unsubscribeLocationDirective = null;
+    }
+    subscribedLocationKey = key;
+    unsubscribeLocationDirective = subscribeToUserLocationDirective(orgId, user, (directive) => {
+      const cur = get().user;
+      if (!cur) return;
+      set({
+        user: {
+          ...cur,
+          locationTrackingEnabled: directive.locationTrackingEnabled,
+          locationPermissionStatus: directive.locationPermissionStatus,
+          lastLocation: directive.lastLocation ?? cur.lastLocation ?? null,
+        },
+      });
+    });
+  },
+
   initialize: async () => {
     set({ isLoading: true });
     try {
@@ -296,6 +337,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             if (get().isAuthenticated) {
               get().loadRecentPunches();
               get().loadDepartments(true);
+              get().startLocationDirectiveListener(true);
             }
           }
         });
@@ -332,9 +374,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           isLoading: false,
         });
 
-        // Load recent attendance punches & department approver assignments in background
+        // Load recent attendance punches, department approver assignments & location tracking directive
         get().loadRecentPunches();
         get().loadDepartments(true);
+        get().startLocationDirectiveListener(true);
         return;
       }
 
@@ -378,7 +421,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
       const [punches, shiftConfig] = await Promise.all([
         authService.fetchRecentPunches(orgId, userId, { throwOnError: true }),
-        authService.fetchOrgShiftConfig(orgId),
+        authService.fetchOrgShiftConfig(orgId, userId),
       ]);
       const dailySummaries = authService.buildDailyAttendanceSummary(punches, userId, shiftConfig);
       set({ recentPunches: punches, dailyAttendance: dailySummaries, workingShift: shiftConfig, syncError: null });
@@ -414,6 +457,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     });
     get().loadRecentPunches();
     get().loadDepartments(true);
+    get().startLocationDirectiveListener(true);
   },
 
   verifyOrg: async (orgId: string) => {
@@ -440,9 +484,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         isLoading: false,
       });
 
-      // Load attendance punches & department approver assignments
+      // Load attendance punches, department approver assignments & location tracking directive
       get().loadRecentPunches();
       get().loadDepartments(true);
+      get().startLocationDirectiveListener(true);
     } catch (err: any) {
       set({ isLoading: false, error: err.message || 'Login failed' });
       throw err;
@@ -487,8 +532,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         isLoading: false,
       });
 
-      // Load attendance punches for the linked fingerprintId
+      // Load attendance punches & location tracking directive for the linked fingerprintId
       get().loadRecentPunches();
+      get().startLocationDirectiveListener(true);
     } catch (err: any) {
       set({ isLoading: false, error: err.message || 'Signup failed' });
       throw err;
@@ -527,6 +573,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       unsubscribeRbacPolicy();
       unsubscribeRbacPolicy = null;
     }
+    if (unsubscribeLocationDirective) {
+      unsubscribeLocationDirective();
+      unsubscribeLocationDirective = null;
+      subscribedLocationKey = null;
+    }
+    await stopAllLocationTracking().catch(() => {});
 
     set({
       user: null,

@@ -1,5 +1,8 @@
 import { registerRootComponent } from 'expo';
 
+// Register background TaskManager tasks at top-level module scope before mounting App
+import './src/services/locationTrackingService';
+
 import App from './App';
 
 // registerRootComponent calls AppRegistry.registerComponent('main', () => App);

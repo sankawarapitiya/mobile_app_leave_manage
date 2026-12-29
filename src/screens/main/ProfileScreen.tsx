@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -8,6 +8,7 @@ import {
   Pressable,
   Modal,
   ActivityIndicator,
+  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -26,6 +27,7 @@ import {
   DownloadCloud,
   FolderDown,
   ExternalLink,
+  MapPin,
 } from 'lucide-react-native';
 import { useShallow } from 'zustand/react/shallow';
 import { useTheme } from '../../theme/ThemeContext';
@@ -42,6 +44,12 @@ import {
   CURRENT_VERSION_CODE,
 } from '../../services/updateService';
 import { AppUpdateModal } from '../../components/AppUpdateModal';
+import {
+  getLocationTrackingRuntimeState,
+  LiveTrackingRuntimeState,
+  requestBackgroundAccessManually,
+  subscribeLocationTrackingState,
+} from '../../services/locationTrackingService';
 
 export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
@@ -66,6 +74,13 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
   );
   void rbacPolicy;
   const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
+  const [trackingState, setTrackingState] = useState<LiveTrackingRuntimeState>(() =>
+    getLocationTrackingRuntimeState()
+  );
+
+  useEffect(() => {
+    return subscribeLocationTrackingState(setTrackingState);
+  }, []);
 
   // App Update states
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -577,6 +592,118 @@ export const ProfileScreen: React.FC<{ navigation?: any }> = ({ navigation }) =>
             )}
 
             {/* SECURITY: publishing updates from the app was removed; use scripts/publish-app-update.js (Admin SDK). */}
+          </View>
+        </View>
+
+        {/* Work Location Tracking Status (Managed by Web Admin) */}
+        <View style={styles.section}>
+          <View
+            style={[
+              styles.updateCard,
+              {
+                backgroundColor: colors.card,
+                borderColor: trackingState.adminEnabled ? colors.primary + '55' : colors.border,
+                borderRadius: borderRadius.md,
+              },
+            ]}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <View
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 18,
+                  backgroundColor: trackingState.adminEnabled
+                    ? colors.primary + '18'
+                    : colors.surfaceSubtle,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <MapPin
+                  size={18}
+                  color={trackingState.adminEnabled ? colors.primary : colors.textSecondary}
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[typography.bodyBold, { color: colors.textPrimary }]}>
+                  Work Location Tracking
+                </Text>
+                <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+                  {trackingState.adminEnabled
+                    ? trackingState.permissionStatus === 'granted_background'
+                      ? 'Active (Background + Foreground GPS)'
+                      : trackingState.permissionStatus === 'granted_foreground'
+                      ? 'Active while app is open (Foreground GPS)'
+                      : trackingState.permissionStatus === 'services_disabled'
+                      ? 'Enabled by Admin — Device GPS is turned off'
+                      : 'Enabled by Admin — Location permission required'
+                    : 'Disabled by Administrator for your account'}
+                </Text>
+              </View>
+              <View
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  backgroundColor: trackingState.adminEnabled
+                    ? trackingState.isTrackingActive
+                      ? '#DCFCE7'
+                      : '#FEF3C7'
+                    : colors.surfaceSubtle,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: '700',
+                    color: trackingState.adminEnabled
+                      ? trackingState.isTrackingActive
+                        ? '#15803D'
+                        : '#B45309'
+                      : colors.textSecondary,
+                  }}
+                >
+                  {trackingState.adminEnabled
+                    ? trackingState.isTrackingActive
+                      ? 'ON'
+                      : 'NEEDS GPS'
+                    : 'OFF'}
+                </Text>
+              </View>
+            </View>
+
+            {trackingState.adminEnabled && trackingState.lastLocation && (
+              <Text
+                style={[
+                  typography.caption,
+                  { color: colors.textSecondary, marginTop: 8 },
+                ]}
+              >
+                Last synced:{' '}
+                {new Date(trackingState.lastLocation.updatedAt).toLocaleTimeString()} •{' '}
+                {trackingState.lastLocation.lat.toFixed(5)},{' '}
+                {trackingState.lastLocation.lng.toFixed(5)}
+                {trackingState.lastLocation.accuracy
+                  ? ` (±${trackingState.lastLocation.accuracy}m)`
+                  : ''}
+              </Text>
+            )}
+
+            {trackingState.adminEnabled &&
+              Platform.OS !== 'web' &&
+              trackingState.permissionStatus !== 'granted_background' && (
+                <View style={{ marginTop: 10 }}>
+                  <CustomButton
+                    title="Allow Background Location Access"
+                    variant="outline"
+                    onPress={() => {
+                      triggerHaptic.selection();
+                      requestBackgroundAccessManually().catch(() => {});
+                    }}
+                  />
+                </View>
+              )}
           </View>
         </View>
 

@@ -9,6 +9,8 @@
  */
 
 export interface WorkingShiftConfig {
+  id?: string | number;
+  name?: string;
   startTime: string;
   endTime: string;
   fullDayHours: number;
@@ -86,6 +88,8 @@ export function normalizeShiftConfig(raw?: Record<string, any> | null): WorkingS
   };
 
   return {
+    id: raw.id ?? raw.shiftId ?? raw.shift_id,
+    name: raw.name ? String(raw.name) : undefined,
     startTime: String(raw.startTime || raw.start_time || DEFAULT_SHIFT_CONFIG.startTime),
     endTime: String(raw.endTime || raw.end_time || DEFAULT_SHIFT_CONFIG.endTime),
     fullDayHours: toNum(raw.fullDayHours ?? raw.full_day_hours, DEFAULT_SHIFT_CONFIG.fullDayHours),

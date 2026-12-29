@@ -1,5 +1,23 @@
 export type UserRole = 'employee' | 'manager';
 
+export type LocationPermissionStatus =
+  | 'granted_background'
+  | 'granted_foreground'
+  | 'denied'
+  | 'services_disabled'
+  | 'unknown';
+
+export interface UserLocationSnapshot {
+  lat: number;
+  lng: number;
+  accuracy: number | null;
+  speed: number | null;
+  heading: number | null;
+  altitude: number | null;
+  source: 'foreground' | 'background' | 'web';
+  updatedAt: string;
+}
+
 export interface UserProfile {
   uid: string;
   fullName: string;
@@ -18,6 +36,10 @@ export interface UserProfile {
   phone?: string;
   attendanceLinked?: boolean;
   isMobileEnabled?: boolean;
+  locationTrackingEnabled?: boolean;
+  locationPermissionStatus?: LocationPermissionStatus;
+  lastLocation?: UserLocationSnapshot | null;
+  locationUpdatedAt?: string;
   pin?: string;
   pinSetAt?: string;
   createdAt: string;
@@ -35,6 +57,10 @@ export interface EmployeeMobileAccess {
   phone: string;
   nic?: string;
   isMobileEnabled: boolean;
+  locationTrackingEnabled?: boolean;
+  locationPermissionStatus?: LocationPermissionStatus;
+  lastLocation?: UserLocationSnapshot | null;
+  locationUpdatedAt?: string;
   pin?: string;
   pinSetAt?: string;
   mobileRole: UserRole;

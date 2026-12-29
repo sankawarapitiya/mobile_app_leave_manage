@@ -39,7 +39,9 @@ import {
   evaluateDailyAttendance,
 } from '../../utils/shiftRules';
 
-const orgShiftCache: Record<string, WorkingShiftConfig> = {};
+// Short-lived cache of organization working shifts so pull-to-refresh picks up shift changes promptly
+const ORG_SHIFTS_CACHE_TTL_MS = 60_000;
+const orgShiftsListCache: Record<string, { fetchedAt: number; shifts: { docId: string; data: Record<string, any> }[] }> = {};
 
 export const DEFAULT_ORG_ID =
   process.env.EXPO_PUBLIC_DEFAULT_ORG_ID || 'DSOFFICE_LUNUGAMWEHERA';
@@ -329,24 +331,76 @@ export const authService = {
   },
 
   /**
-   * Fetch organization's active working shift config from organizations/{orgId}/working_shifts
-   * so mobile attendance rules match Attendance_System/attendance_system/src/shiftEngine.js.
+   * Fetch the assigned working shift for a specific employee (by reading `shiftId` from
+   * `organizations/{orgId}/employees/{userId}` and matching against `organizations/{orgId}/working_shifts`),
+   * falling back to the organization's default shift when unassigned.
    */
-  fetchOrgShiftConfig: async (orgId: string): Promise<WorkingShiftConfig> => {
+  fetchOrgShiftConfig: async (orgId: string, userId?: string): Promise<WorkingShiftConfig> => {
     const cleanOrg = (orgId || DEFAULT_ORG_ID).trim().toUpperCase();
-    if (orgShiftCache[cleanOrg]) return orgShiftCache[cleanOrg];
     if (!isFirebaseConfigured || !db) return { ...DEFAULT_SHIFT_CONFIG };
 
     try {
-      const snap = await getDocs(collection(db, 'organizations', cleanOrg, 'working_shifts'));
-      if (!snap.empty) {
-        const docs = snap.docs.map((d) => d.data());
-        const defaultShift =
-          docs.find((s) => s.isDefault || s.is_default === 1 || s.is_default === true) || docs[0];
-        const normalized = normalizeShiftConfig(defaultShift);
-        orgShiftCache[cleanOrg] = normalized;
-        return normalized;
+      const now = Date.now();
+      let cached = orgShiftsListCache[cleanOrg];
+      if (!cached || now - cached.fetchedAt > ORG_SHIFTS_CACHE_TTL_MS) {
+        const snap = await getDocs(collection(db, 'organizations', cleanOrg, 'working_shifts'));
+        cached = {
+          fetchedAt: now,
+          shifts: snap.docs.map((d) => ({ docId: d.id, data: d.data() || {} })),
+        };
+        orgShiftsListCache[cleanOrg] = cached;
       }
+
+      if (cached.shifts.length === 0) {
+        return { ...DEFAULT_SHIFT_CONFIG };
+      }
+
+      // 1. Resolve employee's assigned shiftId if a specific userId was supplied
+      const cleanUserId = String(userId || '').replace(/^emp_/, '').trim();
+      if (cleanUserId && cleanUserId.toLowerCase() !== 'admin') {
+        let assignedShiftId: string | null = null;
+        try {
+          let empSnap = await getDoc(doc(db, 'organizations', cleanOrg, 'employees', cleanUserId));
+          if (!empSnap.exists()) {
+            empSnap = await getDoc(doc(db, 'organizations', cleanOrg, 'employees', `emp_${cleanUserId}`));
+          }
+          if (empSnap.exists()) {
+            const empData = empSnap.data() || {};
+            const rawShiftId = empData.shiftId ?? empData.shift_id;
+            if (rawShiftId !== undefined && rawShiftId !== null && String(rawShiftId).trim() !== '') {
+              assignedShiftId = String(rawShiftId).trim();
+            }
+          }
+        } catch {
+          // Fall back to org default shift
+        }
+
+        if (assignedShiftId) {
+          const assignedMatch = cached.shifts.find(({ docId, data }) => {
+            const candidateIds = [
+              docId,
+              docId.replace(/^shift_/, ''),
+              data.id !== undefined ? String(data.id) : '',
+              data.shiftId !== undefined ? String(data.shiftId) : '',
+              data.shift_id !== undefined ? String(data.shift_id) : '',
+            ].filter(Boolean);
+            return (
+              candidateIds.includes(assignedShiftId!) ||
+              candidateIds.includes(`shift_${assignedShiftId}`)
+            );
+          });
+          if (assignedMatch) {
+            return normalizeShiftConfig({ id: assignedMatch.docId.replace(/^shift_/, ''), ...assignedMatch.data });
+          }
+        }
+      }
+
+      // 2. Fallback to organization default shift
+      const defaultEntry =
+        cached.shifts.find(
+          ({ data }) => data.isDefault === true || data.is_default === 1 || data.is_default === true
+        ) || cached.shifts[0];
+      return normalizeShiftConfig({ id: defaultEntry.docId.replace(/^shift_/, ''), ...defaultEntry.data });
     } catch {
       // Fallback to default shift rules
     }
@@ -457,7 +511,7 @@ export const authService = {
     try {
       const [punches, shiftConfig] = await Promise.all([
         authService.fetchRecentPunches(orgId, userId),
-        authService.fetchOrgShiftConfig(orgId),
+        authService.fetchOrgShiftConfig(orgId, userId),
       ]);
       return authService.buildDailyAttendanceSummary(punches, userId, shiftConfig);
     } catch (err) {
