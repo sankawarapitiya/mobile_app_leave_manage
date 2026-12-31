@@ -1,6 +1,6 @@
 {
   "name": "mobile_app_leave_manage",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "main": "index.ts",
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",

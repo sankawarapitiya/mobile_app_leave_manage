@@ -663,3 +663,239 @@ export function evaluateDailyAttendance(
     otHours: 0,
   };
 }
+
+export type CountdownDepartureMode = 'full_day' | 'short_leave' | 'half_day';
+
+export interface DepartureOption {
+  mode: CountdownDepartureMode;
+  label: string;
+  shortLabel: string;
+  available: boolean;
+  unavailableReason?: string;
+  targetMinutes: number | null;
+  targetDurationHours?: number;
+  badgeText?: string;
+}
+
+export interface DepartureTargetsResult {
+  options: Record<CountdownDepartureMode, DepartureOption>;
+  defaultMode: CountdownDepartureMode;
+  shortLeavesUsed: number;
+  shortLeavesMax: number;
+  shortLeavesRemaining: number;
+  isLateCovering: boolean;
+  isOffDay: boolean;
+}
+
+/**
+ * Compute live departure countdown targets (Full Day, Evening Short Leave, Half Day)
+ * matching evaluateDailyAttendance / Web shiftEngine.js 100%.
+ */
+export function computeDepartureTargets(
+  checkInMins: number,
+  shift: WorkingShiftConfig = DEFAULT_SHIFT_CONFIG,
+  shortLeavesUsedThisMonth = 0,
+  options?: EvaluateDailyAttendanceOptions
+): DepartureTargetsResult {
+  const shiftStartMins = parseTimeToMins(shift.startTime) ?? 510; // 08:30
+  const shiftEndMins = parseTimeToMins(shift.endTime) ?? 975; // 16:15
+  const fullDayHours = Number(shift.fullDayHours) > 0 ? Number(shift.fullDayHours) : 7.75;
+  const mShortStartMins = parseTimeToMins(shift.morningShortLeaveStart) ?? 540; // 09:00
+  const mShortEndMins = parseTimeToMins(shift.morningShortLeaveEnd) ?? 600; // 10:00
+  const eShortStartMins = parseTimeToMins(shift.eveningShortLeaveStart) ?? 885; // 14:45
+
+  const isShortLeaveEnabled = Boolean(shift.enableShortLeave);
+  const shortLeavesMax = shift.monthlyShortLeaves ?? 2;
+  const shortLeavesUsed = Math.max(0, Math.floor(shortLeavesUsedThisMonth || 0));
+  const shortLeavesRemaining = Math.max(0, shortLeavesMax - shortLeavesUsed);
+
+  const requireLateCover = Boolean(shift.lateCoverEnd);
+  const isHalfDayCalcEnabled = Boolean(shift.enableHalfDayCalc);
+  const halfDayHours = shift.halfDayHours || 3.5;
+  const lateHalfDayHours = shift.lateHalfDayHours || 4.0;
+  const standardHalfDayEndMins = shiftStartMins + Math.round(halfDayHours * 60);
+  const lateHalfDayDurationMins = Math.round(lateHalfDayHours * 60);
+
+  const rulePriority =
+    Array.isArray(shift.rulePriority) && shift.rulePriority.length > 0
+      ? shift.rulePriority
+      : [...DEFAULT_RULE_PRIORITY];
+  const halfDayBeforeShortLeave = rulePriority.indexOf('half_day') < rulePriority.indexOf('short_leave');
+
+  const dayClass = classifyAttendanceDay(options?.dateStr, shift, options?.holidays || []);
+  if (!dayClass.isWorkingDay) {
+    const offReason = `Not applicable on ${dayClass.label}`;
+    return {
+      options: {
+        full_day: {
+          mode: 'full_day',
+          label: 'Full Day',
+          shortLabel: 'Full Day',
+          available: true,
+          targetMinutes: checkInMins + Math.round(fullDayHours * 60),
+          targetDurationHours: fullDayHours,
+        },
+        short_leave: {
+          mode: 'short_leave',
+          label: 'Short Leave (Evening)',
+          shortLabel: 'Short Leave',
+          available: false,
+          unavailableReason: offReason,
+          targetMinutes: null,
+        },
+        half_day: {
+          mode: 'half_day',
+          label: 'Half Day',
+          shortLabel: 'Half Day',
+          available: false,
+          unavailableReason: offReason,
+          targetMinutes: null,
+        },
+      },
+      defaultMode: 'full_day',
+      shortLeavesUsed,
+      shortLeavesMax,
+      shortLeavesRemaining,
+      isLateCovering: false,
+      isOffDay: true,
+    };
+  }
+
+  const isLate = checkInMins > shiftStartMins;
+  const lateMins = Math.max(0, checkInMins - shiftStartMins);
+  const effectiveLateMins = requireLateCover ? lateMins : 0;
+  const isLateCovering = isLate && requireLateCover;
+  const arrivedPastCutoff = isShortLeaveEnabled && checkInMins > mShortEndMins;
+  const inMorningShortLeaveWindow =
+    isShortLeaveEnabled && checkInMins >= mShortStartMins && checkInMins <= mShortEndMins;
+
+  // 1. Full Day Option
+  let fullDayOption: DepartureOption;
+  if (arrivedPastCutoff && isHalfDayCalcEnabled) {
+    fullDayOption = {
+      mode: 'full_day',
+      label: 'Full Day',
+      shortLabel: 'Full Day',
+      available: false,
+      unavailableReason: `Arrived after ${shift.morningShortLeaveEnd} — capped at Half Day`,
+      targetMinutes: null,
+    };
+  } else {
+    const fullDayTargetMins =
+      inMorningShortLeaveWindow && shortLeavesRemaining > 0
+        ? shiftEndMins
+        : shiftEndMins + effectiveLateMins;
+    fullDayOption = {
+      mode: 'full_day',
+      label: isLateCovering && !(inMorningShortLeaveWindow && shortLeavesRemaining > 0) ? 'Full Day (Late Cover)' : 'Full Day',
+      shortLabel: 'Full Day',
+      available: true,
+      targetMinutes: fullDayTargetMins,
+      targetDurationHours: fullDayHours,
+    };
+  }
+
+  // 2. Evening Short Leave Option
+  let shortLeaveOption: DepartureOption;
+  if (!isShortLeaveEnabled) {
+    shortLeaveOption = {
+      mode: 'short_leave',
+      label: 'Short Leave (Evening)',
+      shortLabel: 'Short Leave',
+      available: false,
+      unavailableReason: 'Disabled in shift policy',
+      targetMinutes: null,
+    };
+  } else if (halfDayBeforeShortLeave) {
+    shortLeaveOption = {
+      mode: 'short_leave',
+      label: 'Short Leave (Evening)',
+      shortLabel: 'Short Leave',
+      available: false,
+      unavailableReason: 'Half Day takes priority in shift policy',
+      targetMinutes: null,
+    };
+  } else if (arrivedPastCutoff) {
+    shortLeaveOption = {
+      mode: 'short_leave',
+      label: 'Short Leave (Evening)',
+      shortLabel: 'Short Leave',
+      available: false,
+      unavailableReason: `Arrived after ${shift.morningShortLeaveEnd} — capped at Half Day`,
+      targetMinutes: null,
+    };
+  } else if (inMorningShortLeaveWindow) {
+    shortLeaveOption = {
+      mode: 'short_leave',
+      label: 'Short Leave (Evening)',
+      shortLabel: 'Short Leave',
+      available: false,
+      unavailableReason: 'Morning Short Leave window active',
+      targetMinutes: null,
+    };
+  } else if (shortLeavesRemaining <= 0) {
+    shortLeaveOption = {
+      mode: 'short_leave',
+      label: 'Short Leave (Evening)',
+      shortLabel: 'Short Leave',
+      available: false,
+      unavailableReason: `0/${shortLeavesMax} remaining this month`,
+      targetMinutes: null,
+      badgeText: `0/${shortLeavesMax} left`,
+    };
+  } else {
+    const requiredEveningSlMin = eShortStartMins + effectiveLateMins;
+    shortLeaveOption = {
+      mode: 'short_leave',
+      label: 'Short Leave (Evening)',
+      shortLabel: 'Short Leave',
+      available: true,
+      targetMinutes: requiredEveningSlMin,
+      badgeText: `${shortLeavesRemaining}/${shortLeavesMax} left`,
+    };
+  }
+
+  // 3. Half Day Option
+  let halfDayOption: DepartureOption;
+  if (!isHalfDayCalcEnabled) {
+    halfDayOption = {
+      mode: 'half_day',
+      label: 'Half Day',
+      shortLabel: 'Half Day',
+      available: false,
+      unavailableReason: 'Disabled in shift policy',
+      targetMinutes: null,
+    };
+  } else {
+    const useLateHalfDay = arrivedPastCutoff || inMorningShortLeaveWindow || effectiveLateMins > 0;
+    const halfDayTargetMins = useLateHalfDay
+      ? checkInMins + lateHalfDayDurationMins
+      : standardHalfDayEndMins;
+    const durationHrs = useLateHalfDay ? lateHalfDayHours : halfDayHours;
+    halfDayOption = {
+      mode: 'half_day',
+      label: useLateHalfDay ? `Half Day (${durationHrs}h)` : `Half Day (${durationHrs}h)`,
+      shortLabel: 'Half Day',
+      available: true,
+      targetMinutes: halfDayTargetMins,
+      targetDurationHours: durationHrs,
+    };
+  }
+
+  const defaultMode: CountdownDepartureMode =
+    !fullDayOption.available && halfDayOption.available ? 'half_day' : 'full_day';
+
+  return {
+    options: {
+      full_day: fullDayOption,
+      short_leave: shortLeaveOption,
+      half_day: halfDayOption,
+    },
+    defaultMode,
+    shortLeavesUsed,
+    shortLeavesMax,
+    shortLeavesRemaining,
+    isLateCovering,
+    isOffDay: false,
+  };
+}

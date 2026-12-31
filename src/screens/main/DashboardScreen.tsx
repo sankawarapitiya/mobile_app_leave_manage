@@ -9,13 +9,18 @@ import {
   Alert,
   Platform,
   PanResponder,
+  Modal,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   Plus,
   Calendar,
   Sparkles,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  Check,
+  X,
   Gift,
   Building2,
   Clock,
@@ -53,6 +58,23 @@ import { palette } from '../../theme/colors';
 import { triggerHaptic } from '../../utils/haptics';
 import { toast } from '../../utils/toast';
 import { useResponsiveLayout } from '../../utils/responsive';
+import {
+  computeDepartureTargets,
+  CountdownDepartureMode,
+  DEFAULT_SHIFT_CONFIG,
+  HolidayEntry,
+} from '../../utils/shiftRules';
+
+const COUNTDOWN_MODE_STORAGE_KEY = 'countdown_departure_mode_v1';
+
+function formatMinsAsClockTime(totalMins: number): string {
+  const normalized = ((Math.round(totalMins) % 1440) + 1440) % 1440;
+  const hrs = Math.floor(normalized / 60);
+  const mins = String(normalized % 60).padStart(2, '0');
+  const suffix = hrs >= 12 ? 'PM' : 'AM';
+  const h12 = hrs % 12 === 0 ? 12 : hrs % 12;
+  return `${h12}:${mins} ${suffix}`;
+}
 
 function playFullDayCompleteCue(title: string, body: string) {
   triggerHaptic.success();
@@ -174,8 +196,43 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
   const lastDailyTapRef = useRef<number>(0);
   const [countdownNowMs, setCountdownNowMs] = useState<number>(() => Date.now());
   const [countdownSoundEnabled, setCountdownSoundEnabled] = useState<boolean>(true);
+  const [departureMode, setDepartureMode] = useState<CountdownDepartureMode>('full_day');
+  const [showDepartureModal, setShowDepartureModal] = useState<boolean>(false);
   const notifiedFullDayKeyRef = useRef<string>('');
   const prevRemainingMsRef = useRef<number | null>(null);
+  const prevDepartureModeRef = useRef<CountdownDepartureMode>('full_day');
+
+  // Restore today's selected countdown departure mode (auto-resets on a new day)
+  useEffect(() => {
+    let isMounted = true;
+    AsyncStorage.getItem(COUNTDOWN_MODE_STORAGE_KEY)
+      .then((raw) => {
+        if (!isMounted || !raw) return;
+        const parsed = JSON.parse(raw);
+        const now = new Date();
+        const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        if (
+          parsed?.date === todayStr &&
+          (parsed.mode === 'full_day' || parsed.mode === 'short_leave' || parsed.mode === 'half_day')
+        ) {
+          setDepartureMode(parsed.mode);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const handleSelectDepartureMode = useCallback((mode: CountdownDepartureMode, todayStr: string) => {
+    triggerHaptic.selection();
+    setDepartureMode(mode);
+    setShowDepartureModal(false);
+    AsyncStorage.setItem(
+      COUNTDOWN_MODE_STORAGE_KEY,
+      JSON.stringify({ date: todayStr, mode })
+    ).catch(() => {});
+  }, []);
 
   // App Update states
   const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
@@ -456,11 +513,25 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     );
   }, [requests]);
 
-  // Live Full-Day Cover Time Countdown based on today's first biometric punch & org working shift
+  // Live Departure Countdown based on today's first biometric punch, shift policy & selected mode
   const todayCoverInfo = useMemo(() => {
     const now = new Date(countdownNowMs);
     const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const todayRow = (dailyAttendance || []).find((d) => d.date === todayStr);
+    const currentMonthPrefix = todayStr.slice(0, 7);
+
+    const ownIds = new Set(
+      [fpId, user?.rawUserId, user?.uid]
+        .filter(Boolean)
+        .map((id) => String(id).replace(/^emp_/, '').trim())
+    );
+    const matchesCurrentUser = (rowUserId?: string) => {
+      if (ownIds.size === 0 || !rowUserId) return true;
+      const clean = String(rowUserId).replace(/^emp_/, '').trim();
+      return ownIds.has(clean) || ownIds.has(String(rowUserId).trim());
+    };
+
+    const rowsToday = (dailyAttendance || []).filter((d) => d.date === todayStr);
+    const todayRow = rowsToday.find((d) => matchesCurrentUser(d.userId)) || rowsToday[0];
     if (!todayRow) return null;
 
     // Disappear once the employee has already punched out (check-out punch recorded)
@@ -484,22 +555,43 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     }
     if (!checkInDate) return null;
 
-    const fullDayHours = Number(workingShift?.fullDayHours) > 0 ? Number(workingShift.fullDayHours) : 7.75;
-    const requiredMs = Math.round(fullDayHours * 60 * 60 * 1000);
-    const shiftStart = parseTimeOnDate(todayStr, workingShift?.startTime || '08:30');
-    const shiftEnd = parseTimeOnDate(todayStr, workingShift?.endTime || '16:15');
-
-    let targetEndMs = checkInDate.getTime() + requiredMs;
-    if (shiftStart && shiftEnd) {
-      if (checkInDate.getTime() <= shiftStart.getTime()) {
-        targetEndMs = shiftEnd.getTime();
-      } else if (workingShift?.lateCoverEnd !== false) {
-        // Late arrival: cover full day hours from actual check-in
-        targetEndMs = Math.max(shiftEnd.getTime(), checkInDate.getTime() + requiredMs);
-      } else {
-        targetEndMs = shiftEnd.getTime();
+    // Count monthly Short Leaves already consumed this month (excluding today)
+    const shortLeavesUsedThisMonth = (dailyAttendance || []).reduce((count, row) => {
+      if (!row.date || !row.date.startsWith(currentMonthPrefix) || row.date === todayStr) return count;
+      if (todayRow.userId && row.userId && row.userId !== todayRow.userId) return count;
+      const ci = String(row.checkInLabel || '').toLowerCase();
+      const st = String(row.dailyStatus || '').toLowerCase();
+      if (ci.includes('morning short leave') || st.includes('short leave')) {
+        return count + 1;
       }
-    }
+      return count;
+    }, 0);
+
+    const holidayEntries: HolidayEntry[] = (holidays || []).map((h) => ({
+      holidayDate: h.date,
+      name: h.title || (h as any).name || 'Holiday',
+      isRecurring: Boolean((h as any).isRecurring),
+    }));
+
+    const checkInMins = checkInDate.getHours() * 60 + checkInDate.getMinutes();
+    const shiftCfg = workingShift || DEFAULT_SHIFT_CONFIG;
+    const targets = computeDepartureTargets(checkInMins, shiftCfg, shortLeavesUsedThisMonth, {
+      dateStr: todayStr,
+      holidays: holidayEntries,
+    });
+
+    const activeMode: CountdownDepartureMode = targets.options[departureMode]?.available
+      ? departureMode
+      : targets.defaultMode;
+    const activeOption = targets.options[activeMode];
+    const targetMins =
+      activeOption.targetMinutes ??
+      targets.options.full_day.targetMinutes ??
+      checkInMins + Math.round((Number(shiftCfg.fullDayHours) || 7.75) * 60);
+
+    const [yr, mo, dy] = todayStr.split('-').map(Number);
+    const targetEndDate = new Date(yr, mo - 1, dy, Math.floor(targetMins / 60), targetMins % 60, 0, 0);
+    const targetEndMs = targetEndDate.getTime();
 
     const totalSpanMs = Math.max(1, targetEndMs - checkInDate.getTime());
     const elapsedMs = Math.max(0, countdownNowMs - checkInDate.getTime());
@@ -509,14 +601,17 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     return {
       todayStr,
       checkInDate,
-      targetEndDate: new Date(targetEndMs),
-      fullDayHours,
+      targetEndDate,
+      activeMode,
+      activeOption,
+      targets,
+      fullDayHours: Number(shiftCfg.fullDayHours) > 0 ? Number(shiftCfg.fullDayHours) : 7.75,
       remainingMs,
       progressPct,
       isCompleted: remainingMs === 0,
-      isLateCovering: Boolean(shiftStart && checkInDate.getTime() > shiftStart.getTime() && workingShift?.lateCoverEnd !== false),
+      isLateCovering: targets.isLateCovering,
     };
-  }, [dailyAttendance, workingShift, countdownNowMs]);
+  }, [dailyAttendance, workingShift, holidays, countdownNowMs, departureMode, fpId, user?.rawUserId, user?.uid]);
 
   const hasTodayCover = Boolean(todayCoverInfo);
 
@@ -529,25 +624,42 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
     return () => clearInterval(timer);
   }, [hasTodayCover]);
 
-  // Trigger completion notification with sound once when full-day cover time finishes
+  // Trigger completion notification with sound once when the selected countdown finishes
   useEffect(() => {
     if (!todayCoverInfo) {
       prevRemainingMsRef.current = null;
       return;
     }
-    const { todayStr, remainingMs, targetEndDate } = todayCoverInfo;
+    const { todayStr, remainingMs, targetEndDate, activeMode } = todayCoverInfo;
+    if (prevDepartureModeRef.current !== activeMode) {
+      prevDepartureModeRef.current = activeMode;
+      prevRemainingMsRef.current = remainingMs;
+      return;
+    }
     const prevRem = prevRemainingMsRef.current;
     prevRemainingMsRef.current = remainingMs;
+    const notifKey = `${todayStr}_${activeMode}`;
 
     if (
       remainingMs === 0 &&
       prevRem !== null &&
       prevRem > 0 &&
-      notifiedFullDayKeyRef.current !== todayStr
+      notifiedFullDayKeyRef.current !== notifKey
     ) {
-      notifiedFullDayKeyRef.current = todayStr;
-      const title = 'Full Day Cover Time Completed!';
-      const body = `You reached your full-day target (${formatClockTime(targetEndDate)}). You may check out now.`;
+      notifiedFullDayKeyRef.current = notifKey;
+      const clockStr = formatClockTime(targetEndDate);
+      const title =
+        activeMode === 'short_leave'
+          ? 'Short Leave Time Reached!'
+          : activeMode === 'half_day'
+          ? 'Half Day Time Completed!'
+          : 'Full Day Cover Time Completed!';
+      const body =
+        activeMode === 'short_leave'
+          ? `You reached your Evening Short Leave time (${clockStr}). You may check out now.`
+          : activeMode === 'half_day'
+          ? `You reached your Half Day target (${clockStr}). You may check out now.`
+          : `You reached your full-day target (${clockStr}). You may check out now.`;
       if (countdownSoundEnabled) {
         playFullDayCompleteCue(title, body);
       } else {
@@ -958,12 +1070,40 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                 </View>
               </View>
 
-              {/* Live Full-Day Cover Time Countdown Card (Today's Biometric Check-In) */}
-              {todayCoverInfo && (
+              {/* Live Departure Countdown Card (Today's Biometric Check-In — Tappable Label to Adjust Mode) */}
+              {todayCoverInfo && (() => {
+                const modeAccent = todayCoverInfo.isCompleted
+                  ? colors.success
+                  : todayCoverInfo.activeMode === 'half_day'
+                  ? colors.warning
+                  : todayCoverInfo.activeMode === 'short_leave'
+                  ? '#7C3AED'
+                  : colors.primary;
+                const modeHeading = todayCoverInfo.isCompleted
+                  ? todayCoverInfo.activeMode === 'short_leave'
+                    ? 'SHORT LEAVE TIME REACHED'
+                    : todayCoverInfo.activeMode === 'half_day'
+                    ? 'HALF DAY TIME COMPLETED'
+                    : 'FULL DAY COVER TIME COMPLETED'
+                  : todayCoverInfo.activeMode === 'short_leave'
+                  ? 'EVENING SHORT LEAVE COUNTDOWN'
+                  : todayCoverInfo.activeMode === 'half_day'
+                  ? 'HALF DAY COUNTDOWN'
+                  : todayCoverInfo.isLateCovering
+                  ? 'LATE COVER • FULL DAY COUNTDOWN'
+                  : 'FULL DAY COVER TIME COUNTDOWN';
+                const targetFooterLabel =
+                  todayCoverInfo.activeMode === 'short_leave'
+                    ? 'Short Leave'
+                    : todayCoverInfo.activeMode === 'half_day'
+                    ? `Half Day (${todayCoverInfo.activeOption.targetDurationHours ?? 3.5}h)`
+                    : `Target (${todayCoverInfo.fullDayHours}h)`;
+
+                return (
                 <View
                   style={{
                     backgroundColor: todayCoverInfo.isCompleted ? colors.successBg : colors.card,
-                    borderColor: todayCoverInfo.isCompleted ? colors.success : colors.primary + '55',
+                    borderColor: todayCoverInfo.isCompleted ? colors.success : modeAccent + '55',
                     borderWidth: 1.5,
                     borderRadius: borderRadius.lg,
                     padding: 14,
@@ -977,26 +1117,44 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                       {todayCoverInfo.isCompleted ? (
                         <CheckCircle2 size={20} color={colors.success} />
                       ) : (
-                        <Timer size={20} color={colors.primary} />
+                        <Timer size={20} color={modeAccent} />
                       )}
                       <View style={{ flex: 1 }}>
-                        <Text
-                          style={[
-                            typography.caption,
-                            {
-                              color: todayCoverInfo.isCompleted ? colors.success : colors.primary,
-                              fontWeight: '800',
-                              fontSize: 10.5,
-                              letterSpacing: 0.3,
-                            },
-                          ]}
+                        <Pressable
+                          onPress={() => {
+                            triggerHaptic.selection();
+                            setShowDepartureModal(true);
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel="Adjust departure countdown mode"
+                          style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            alignSelf: 'flex-start',
+                            gap: 4,
+                            paddingHorizontal: 7,
+                            paddingVertical: 3,
+                            marginLeft: -7,
+                            borderRadius: borderRadius.sm,
+                            backgroundColor: pressed ? modeAccent + '22' : modeAccent + '12',
+                          })}
                         >
-                          {todayCoverInfo.isCompleted
-                            ? 'FULL DAY COVER TIME COMPLETED'
-                            : todayCoverInfo.isLateCovering
-                            ? 'LATE COVER • FULL DAY COUNTDOWN'
-                            : 'FULL DAY COVER TIME COUNTDOWN'}
-                        </Text>
+                          <Text
+                            style={[
+                              typography.caption,
+                              {
+                                color: modeAccent,
+                                fontWeight: '800',
+                                fontSize: 10.5,
+                                letterSpacing: 0.3,
+                              },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {modeHeading}
+                          </Text>
+                          <ChevronDown size={13} color={modeAccent} />
+                        </Pressable>
                         <Text
                           style={[
                             typography.h3,
@@ -1004,6 +1162,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                               color: todayCoverInfo.isCompleted ? colors.success : colors.textPrimary,
                               fontWeight: '800',
                               fontVariant: ['tabular-nums'],
+                              marginTop: 2,
                             },
                           ]}
                         >
@@ -1032,7 +1191,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                       }}
                     >
                       {countdownSoundEnabled ? (
-                        <Volume2 size={13} color={colors.primary} />
+                        <Volume2 size={13} color={modeAccent} />
                       ) : (
                         <VolumeX size={13} color={colors.textTertiary} />
                       )}
@@ -1055,7 +1214,7 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                       style={{
                         height: '100%',
                         width: `${todayCoverInfo.progressPct}%`,
-                        backgroundColor: todayCoverInfo.isCompleted ? colors.success : colors.primary,
+                        backgroundColor: modeAccent,
                         borderRadius: borderRadius.full,
                       }}
                     />
@@ -1066,8 +1225,8 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                       In: <Text style={{ fontWeight: '700', color: colors.textPrimary }}>{formatClockTime(todayCoverInfo.checkInDate)}</Text>
                     </Text>
                     <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 11 }]}>
-                      Target ({todayCoverInfo.fullDayHours}h):{' '}
-                      <Text style={{ fontWeight: '700', color: todayCoverInfo.isCompleted ? colors.success : colors.primary }}>
+                      {targetFooterLabel}:{' '}
+                      <Text style={{ fontWeight: '700', color: modeAccent }}>
                         {formatClockTime(todayCoverInfo.targetEndDate)}
                       </Text>
                     </Text>
@@ -1076,7 +1235,8 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
                     </Text>
                   </View>
                 </View>
-              )}
+                );
+              })()}
 
               {(firebaseInitError || syncError) && (
                 <Pressable
@@ -1863,6 +2023,169 @@ export const DashboardScreen: React.FC<{ navigation: any }> = ({ navigation }) =
           </>
         )}
       </ScrollView>
+
+      {/* Departure Mode Selector Modal (Full Day / Evening Short Leave / Half Day) */}
+      <Modal
+        visible={showDepartureModal && Boolean(todayCoverInfo)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowDepartureModal(false)}
+      >
+        <Pressable
+          style={{
+            flex: 1,
+            backgroundColor: 'rgba(15, 23, 42, 0.55)',
+            justifyContent: 'center',
+            alignItems: 'center',
+            padding: 20,
+          }}
+          onPress={() => setShowDepartureModal(false)}
+        >
+          <Pressable
+            onPress={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: 400,
+              backgroundColor: colors.card,
+              borderRadius: borderRadius.xl,
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: 18,
+              gap: 12,
+              ...elevation.md,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Timer size={18} color={colors.primary} />
+                <Text style={[typography.subtitle1, { color: colors.textPrimary, fontWeight: '800' }]}>
+                  Adjust Departure Countdown
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setShowDepartureModal(false)}
+                style={{
+                  padding: 4,
+                  borderRadius: borderRadius.full,
+                  backgroundColor: colors.surfaceSubtle,
+                }}
+              >
+                <X size={16} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
+              Choose when you plan to leave today. Target times follow your assigned shift policy.
+            </Text>
+
+            {todayCoverInfo &&
+              (['full_day', 'short_leave', 'half_day'] as CountdownDepartureMode[]).map((modeKey) => {
+                const opt = todayCoverInfo.targets.options[modeKey];
+                const isSelected = todayCoverInfo.activeMode === modeKey;
+                const accent =
+                  modeKey === 'half_day'
+                    ? colors.warning
+                    : modeKey === 'short_leave'
+                    ? '#7C3AED'
+                    : colors.primary;
+
+                return (
+                  <Pressable
+                    key={modeKey}
+                    disabled={!opt.available}
+                    onPress={() => handleSelectDepartureMode(modeKey, todayCoverInfo.todayStr)}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: 12,
+                      borderRadius: borderRadius.md,
+                      borderWidth: isSelected ? 1.5 : 1,
+                      borderColor: isSelected ? accent : colors.border,
+                      backgroundColor: !opt.available
+                        ? colors.surfaceSubtle
+                        : isSelected
+                        ? accent + '14'
+                        : pressed
+                        ? colors.surfaceSubtle
+                        : colors.background,
+                      opacity: opt.available ? 1 : 0.55,
+                      gap: 10,
+                    })}
+                  >
+                    <View style={{ flex: 1, gap: 3 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Text
+                          style={[
+                            typography.subtitle2,
+                            { color: colors.textPrimary, fontWeight: '700' },
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                        {opt.badgeText && (
+                          <View
+                            style={{
+                              paddingHorizontal: 7,
+                              paddingVertical: 2,
+                              borderRadius: borderRadius.full,
+                              backgroundColor: opt.available ? accent + '20' : colors.border,
+                            }}
+                          >
+                            <Text
+                              style={[
+                                typography.caption,
+                                {
+                                  color: opt.available ? accent : colors.textSecondary,
+                                  fontWeight: '700',
+                                  fontSize: 10,
+                                },
+                              ]}
+                            >
+                              {opt.badgeText}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: opt.available ? colors.textSecondary : colors.textTertiary,
+                            fontSize: 11.5,
+                          },
+                        ]}
+                      >
+                        {opt.available && opt.targetMinutes !== null
+                          ? `Target check-out: ${formatMinsAsClockTime(opt.targetMinutes)}`
+                          : opt.unavailableReason || 'Unavailable'}
+                      </Text>
+                    </View>
+
+                    {isSelected && (
+                      <View
+                        style={{
+                          width: 24,
+                          height: 24,
+                          borderRadius: 12,
+                          backgroundColor: accent,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Check size={14} color="#FFFFFF" />
+                      </View>
+                    )}
+                  </Pressable>
+                );
+              })}
+
+            <Text style={[typography.caption, { color: colors.textTertiary, fontSize: 10.5, textAlign: 'center' }]}>
+              Adjusts countdown alert only — punch out at or after the target time.
+            </Text>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       {/* In-App Update Modal */}
       <AppUpdateModal
